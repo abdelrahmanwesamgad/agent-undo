@@ -320,6 +320,10 @@ impl Store {
     /// so a restore can itself be undone. Returns (written, deleted).
     pub fn restore(&self, id: u32, scope: Option<&str>) -> io::Result<(usize, usize)> {
         let snap = self.get(id)?;
+        if scope.is_some() && !snap.entries.keys().any(|p| in_scope(p, scope)) && !self.scan().iter().any(|(p, _)| in_scope(p, scope)) {
+            let msg = format!("nothing at {} in snapshot {id} or on disk (paths start at {})", clean(scope.unwrap_or(".")), self.root.display());
+            return Err(io::Error::new(io::ErrorKind::NotFound, msg));
+        }
         self.snapshot(&format!("pre-restore {id}"))?;
         let wanted: Vec<_> = snap.entries.iter().filter(|(p, _)| in_scope(p, scope)).collect();
         // a missing or modified object must stop the restore before anything is touched

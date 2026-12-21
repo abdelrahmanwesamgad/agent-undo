@@ -4,7 +4,7 @@ Snapshot and restore your working tree around AI coding agents. One static Rust 
 
 Agents (Codex, Claude Code, Cursor, anything) delete untracked files, overwrite uncommitted work, and edit files through `sed`/heredocs that built-in rewind features do not track. `agent-undo` watches the directory itself, so it does not matter which tool or which command changed a file.
 
-Status: early MVP, v0.1.3. Tests run on macOS and Linux (see "Not done").
+Status: early MVP, v0.1.4. Tests run on macOS and Linux (see "Not done").
 
 ## Install
 

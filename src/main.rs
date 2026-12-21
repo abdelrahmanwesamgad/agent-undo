@@ -54,6 +54,7 @@ fn main() -> ExitCode {
                 println!("{HELP}");
                 return ExitCode::SUCCESS;
             }
+            _ if a.starts_with('-') => return die(format!("unknown option {}; try --help", clean(&a))),
             _ => pos.push(a),
         }
     }
@@ -61,6 +62,15 @@ fn main() -> ExitCode {
         println!("{HELP}");
         return ExitCode::from(2);
     };
+    let max_args = match cmd.as_str() {
+        "snap" => usize::MAX, // the label
+        "restore" => 2,
+        "diff" => 1,
+        _ => 0,
+    };
+    if let Some(x) = pos[1..].get(max_args).or(tail.first().filter(|_| cmd != "run")) {
+        return die(format!("unexpected argument {}; try --help", clean(x)));
+    }
     let cwd = std::env::current_dir().expect("cwd");
     let creates = matches!(cmd.as_str(), "snap" | "watch" | "run");
     let root = match find_root(&cwd) {
@@ -160,7 +170,17 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
         }
         "restore" => {
             let id: u32 = pos.first().and_then(|s| s.parse().ok()).ok_or_else(|| bad("usage: restore <id> [path]"))?;
-            let (w, d) = st.restore(id, pos.get(1).map(String::as_str))?;
+            if pos.get(1).is_some_and(|p| p.is_empty()) {
+                return Err(bad("the path is empty; leave it out to restore everything")); // e.g. an unset shell variable
+            }
+            // accept `./a` and absolute paths; otherwise paths are relative to the root, as `diff` shows them
+            let scope = pos.get(1).map(|p| {
+                let p = std::path::Path::new(p);
+                let rel: std::path::PathBuf = p.strip_prefix(&st.root).unwrap_or(p).components().filter(|c| *c != std::path::Component::CurDir).collect();
+                rel.to_string_lossy().into_owned()
+            });
+            // `restore 1 .` means everything
+            let (w, d) = st.restore(id, scope.as_deref().filter(|s| !s.is_empty()))?;
             println!("restored snapshot {id}: {w} written, {d} deleted (undo with the 'pre-restore' snapshot)");
         }
         "gc" => {
