@@ -11,7 +11,7 @@ USAGE:
   agent-undo watch                  snapshot on every burst of file changes (Ctrl-C to stop)
   agent-undo run -- <cmd...>        snapshot, run cmd, snapshot again
   agent-undo log                    list snapshots
-  agent-undo diff <id>              what snapshot <id> changed vs the one before it
+  agent-undo diff [id]              what a snapshot (default: latest) changed vs the one before it
   agent-undo restore <id> [path]    put the tree (or one path) back as of <id>
   agent-undo gc [--keep N]          drop old snapshots (default keep 50) and unused data
 
@@ -129,8 +129,11 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
             }
         }
         "diff" => {
-            let id: u32 = pos.first().and_then(|s| s.parse().ok()).ok_or_else(|| bad("usage: diff <id>"))?;
             let snaps = st.list()?;
+            let id: u32 = match pos.first() {
+                Some(s) => s.parse().map_err(|_| bad("usage: diff [id]"))?,
+                None => snaps.last().ok_or_else(|| bad("no snapshots yet"))?.id,
+            };
             let new = snaps.iter().find(|s| s.id == id).ok_or_else(|| bad("no such snapshot"))?;
             let old = snaps.iter().rev().find(|s| s.id < id);
             for (k, p) in Store::changes(old, new) {

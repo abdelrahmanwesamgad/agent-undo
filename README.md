@@ -41,7 +41,7 @@ my unsaved draft
 | `agent-undo watch` | run in a second terminal; snapshots 500 ms after each burst of file changes; during nonstop writes, one about every 10 s |
 | `agent-undo run -- <cmd>` | snapshot, run the command, snapshot again; passes through the exit code |
 | `agent-undo log` | list snapshots with number of changed files |
-| `agent-undo diff <id>` | unified diff of snapshot `<id>` against the one before it |
+| `agent-undo diff [id]` | unified diff of snapshot `id` (default: the latest) against the one before it |
 | `agent-undo restore <id> [path]` | restore everything (or one path) as of `<id>`; files created since are removed |
 | `agent-undo gc [--keep N]` | keep the newest N snapshots (default 50), delete unreferenced data |
 

@@ -159,3 +159,16 @@ fn watch_snapshots_during_constant_writes() {
     child.wait().unwrap();
     assert!(ok, "constant writes blocked every snapshot");
 }
+
+#[test]
+fn diff_without_id_shows_the_latest_snapshot() {
+    let d = tempdir().unwrap();
+    fs::write(d.path().join("a.txt"), "1\n").unwrap();
+    au(d.path(), &["snap"]);
+    fs::write(d.path().join("a.txt"), "2\n").unwrap();
+    au(d.path(), &["snap"]);
+    let latest = out(&au(d.path(), &["diff"]));
+    assert!(latest.contains("M a.txt"), "{latest}");
+    assert_eq!(latest, out(&au(d.path(), &["diff", "2"])));
+    assert!(!au(d.path(), &["diff", "x"]).status.success());
+}
