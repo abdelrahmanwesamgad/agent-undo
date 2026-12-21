@@ -64,7 +64,7 @@ cargo test
 
 ## Not done / limits
 
-- Only text files up to the size limit are protected; large and binary files are not.
+- Only text files up to the size limit are protected; large and binary files are not. `snap`, `run` and `watch` name the files they left out (up to 5), including a gitignored top-level `.env`; other ignored files are not mentioned.
 - Every snapshot re-reads and re-hashes the whole tree (5000 small files: about 0.7 s first run, 0.1 s with a warm cache; large repos will be slower).
 - No compression, no per-file mtime cache, file names containing tab/newline are skipped, symlinks are not tracked.
 - `watch` re-snapshots the whole tree on any event; it cannot say which process changed a file, so it cannot attribute changes to a specific agent turn.

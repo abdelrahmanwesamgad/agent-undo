@@ -172,3 +172,21 @@ fn diff_without_id_shows_the_latest_snapshot() {
     assert_eq!(latest, out(&au(d.path(), &["diff", "2"])));
     assert!(!au(d.path(), &["diff", "x"]).status.success());
 }
+
+#[test]
+fn snap_names_files_it_does_not_back_up() {
+    let d = tempdir().unwrap();
+    fs::write(d.path().join("a.txt"), "hi\n").unwrap();
+    let o = au(d.path(), &["snap"]);
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("WARNING"));
+    fs::write(d.path().join("logo.png"), b"P\0NG").unwrap();
+    fs::write(d.path().join("big.csv"), "x".repeat(1_000_001)).unwrap();
+    fs::write(d.path().join(".env"), "K=v\n").unwrap();
+    fs::write(d.path().join(".gitignore"), ".env\nbuild/\n").unwrap();
+    fs::create_dir(d.path().join("build")).unwrap();
+    fs::write(d.path().join("build/x.bin"), b"\0").unwrap();
+    let o = au(d.path(), &["snap"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success() && err.contains("3 file(s) NOT backed up"), "{err}");
+    assert!([".env (ignored)", "big.csv", "logo.png"].iter().all(|f| err.contains(f)) && !err.contains("x.bin"), "{err}");
+}

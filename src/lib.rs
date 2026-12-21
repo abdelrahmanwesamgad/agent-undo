@@ -3,7 +3,7 @@ use ignore::WalkBuilder;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -161,6 +161,27 @@ impl Store {
             return None;
         }
         Some((data, mode_of(&md)))
+    }
+
+    /// Files a snapshot leaves out: too big, binary or unreadable, plus an ignored top-level `.env*`.
+    pub fn unprotected(&self) -> Vec<String> {
+        let skipped = |p: &Path| {
+            let mut head = vec![];
+            fs::metadata(p).map_or(true, |m| m.len() > self.max_size)
+                || fs::File::open(p).and_then(|f| f.take(8192).read_to_end(&mut head)).is_err()
+                || is_binary(&head)
+        };
+        let files = self.scan();
+        // git cannot bring an ignored .env back either, so it is the one ignored file worth naming
+        let mut out: Vec<String> = fs::read_dir(&self.root).into_iter().flatten().flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".env") && !files.iter().any(|(rel, _)| rel == n))
+            .map(|n| format!("{n} (ignored)"))
+            .collect();
+        out.sort();
+        out.extend(files.into_iter().filter(|(_, p)| skipped(p)).map(|(rel, _)| rel));
+        out
     }
 
     fn obj_path(&self, hash: &str) -> PathBuf {

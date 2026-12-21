@@ -78,16 +78,27 @@ fn snap_msg(st: &Store, label: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A backup that silently leaves files out is worse than none: name them.
+fn warn_unprotected(st: &Store) {
+    let v = st.unprotected();
+    if !v.is_empty() {
+        let shown: Vec<String> = v.iter().take(5).map(|p| clean(p)).collect();
+        let more = if v.len() > 5 { format!(" and {} more", v.len() - 5) } else { String::new() };
+        eprintln!("agent-undo: WARNING: {} file(s) NOT backed up (binary, unreadable, ignored or over --max-size): {}{more}", v.len(), shown.join(", "));
+    }
+}
+
 fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> std::io::Result<ExitCode> {
     let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
     match cmd {
-        "snap" => snap_msg(st, &pos.join(" ").trim().to_string().pipe(|l| if l.is_empty() { "manual".into() } else { l }))?,
+        "snap" => snap_msg(st, &pos.join(" ").trim().to_string().pipe(|l| if l.is_empty() { "manual".into() } else { l })).map(|()| warn_unprotected(st))?,
         "run" => {
             if tail.is_empty() {
                 return Err(bad("usage: agent-undo run -- <cmd...>"));
             }
             let line = tail.join(" ");
             snap_msg(st, &format!("before: {line}"))?;
+            warn_unprotected(st);
             let status = Command::new(&tail[0]).args(&tail[1..]).status()?;
             snap_msg(st, &format!("after: {line}"))?;
             return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
@@ -98,6 +109,7 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
             w.watch(&st.root, RecursiveMode::Recursive).map_err(|e| bad(&e.to_string()))?;
             // listen first, then snapshot: a change made in between is queued, not lost
             snap_msg(st, "watch start")?;
+            warn_unprotected(st);
             println!("watching {} (Ctrl-C to stop)", st.root.display());
             let relevant = |e: &notify::Result<notify::Event>| match e {
                 // access events include our own reads while taking a snapshot (Linux)
