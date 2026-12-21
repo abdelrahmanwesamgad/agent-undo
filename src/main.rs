@@ -4,6 +4,11 @@ use std::process::{Command, ExitCode};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+// std's print macros panic when the reader is gone (`| head`); losing the rest of the text is fine, crashing is not.
+macro_rules! print { ($($t:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!($($t)*)); }} }
+macro_rules! println { ($($t:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($t)*))); }} }
+macro_rules! eprintln { ($($t:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{}\n", format_args!($($t)*))); }} }
+
 const HELP: &str = "agent-undo: snapshot/restore your working tree around AI coding agents
 
 USAGE:
