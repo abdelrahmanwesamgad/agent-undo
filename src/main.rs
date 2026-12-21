@@ -54,6 +54,10 @@ fn main() -> ExitCode {
                 println!("{HELP}");
                 return ExitCode::SUCCESS;
             }
+            "-V" | "--version" => {
+                println!("agent-undo {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
             _ if a.starts_with('-') => return die(format!("unknown option {}; try --help", clean(&a))),
             _ => pos.push(a),
         }
@@ -180,8 +184,15 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
                 rel.to_string_lossy().into_owned()
             });
             // `restore 1 .` means everything
-            let (w, d) = st.restore(id, scope.as_deref().filter(|s| !s.is_empty()))?;
+            let scope = scope.as_deref().filter(|s| !s.is_empty());
+            let (w, d) = st.restore(id, scope)?;
             println!("restored snapshot {id}: {w} written, {d} deleted (undo with the 'pre-restore' snapshot)");
+            let kept = st.kept(&st.get(id)?, scope);
+            if !kept.is_empty() {
+                let shown: Vec<String> = kept.iter().take(5).map(|p| clean(p)).collect();
+                let more = if kept.len() > 5 { ", ..." } else { "" };
+                println!("{} file(s) left as they are, snapshot {id} had no backup of them: {}{more}", kept.len(), shown.join(", "));
+            }
         }
         "gc" => {
             let (s, o) = st.gc(keep)?;

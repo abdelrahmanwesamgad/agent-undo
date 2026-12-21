@@ -1,7 +1,7 @@
 //! Core: content-addressed snapshots of a working tree under `<root>/.agent-undo`.
 use ignore::WalkBuilder;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,8 @@ pub struct Snap {
     pub time: u64,
     pub label: String,
     pub entries: Entries,
+    /// Files that were there but not backed up (binary, too big, unreadable). Restore must not take them for new files.
+    pub skipped: BTreeSet<String>,
 }
 
 pub struct Store {
@@ -230,9 +232,12 @@ impl Store {
         fs::create_dir_all(self.dir().join("snaps"))?;
         // copies of 0600 files (.env, keys) live here: keep the store owner-only
         set_mode(&self.dir(), 0o700);
-        let mut entries = Entries::new();
+        let (mut entries, mut skipped) = (Entries::new(), BTreeSet::new());
         for (rel, path) in self.scan() {
-            let Some((data, mode)) = self.readable(&path) else { continue };
+            let Some((data, mode)) = self.readable(&path) else {
+                skipped.insert(rel);
+                continue;
+            };
             let hash: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
             let op = self.obj_path(&hash);
             if !op.exists() {
@@ -244,7 +249,10 @@ impl Store {
             entries.insert(rel, (mode, hash));
         }
         let snaps = self.list()?;
-        if snaps.last().is_some_and(|l| l.entries == entries) {
+        if let Some(l) = snaps.last().filter(|l| l.entries == entries) {
+            if !skipped.is_subset(&l.skipped) {
+                self.write_skipped(l.id, &skipped | &l.skipped)?;
+            }
             return Ok(None);
         }
         let snap = Snap {
@@ -255,16 +263,36 @@ impl Store {
             time: now(),
             label: label.replace('\n', " "),
             entries,
+            skipped,
         };
+        // before the snapshot itself: a snapshot without its list would let restore delete those files
+        self.write_skipped(snap.id, snap.skipped.clone())?;
         let mut text = format!("{}\n{}\n", snap.time, snap.label);
         for (p, (m, h)) in &snap.entries {
             text.push_str(&format!("{m:o}\t{h}\t{p}\n"));
         }
-        let f = self.dir().join("snaps").join(format!("{:08}", snap.id));
+        let f = self.snap_path(snap.id);
         let tmp = f.with_extension("tmp");
         private_write(&tmp, text.as_bytes())?;
         fs::rename(&tmp, &f)?;
         Ok(Some(snap))
+    }
+
+    fn snap_path(&self, id: u32) -> PathBuf {
+        self.dir().join("snaps").join(format!("{id:08}"))
+    }
+
+    /// A file of its own, not lines in the snapshot: agent-undo 0.1.4 and older drop a snapshot with lines they do not know.
+    fn write_skipped(&self, id: u32, paths: BTreeSet<String>) -> io::Result<()> {
+        let f = self.snap_path(id).with_extension("skipped");
+        let tmp = f.with_extension("skipped-tmp");
+        private_write(&tmp, paths.into_iter().map(|p| p + "\n").collect::<String>().as_bytes())?;
+        fs::rename(&tmp, &f)
+    }
+
+    /// Files `restore` leaves alone although they look like new ones: they were there, but not backed up.
+    pub fn kept(&self, snap: &Snap, scope: Option<&str>) -> Vec<String> {
+        snap.skipped.iter().filter(|p| in_scope(p, scope) && self.readable(&self.root.join(p)).is_some()).cloned().collect()
     }
 
     /// Read an object and check it still hashes to its name (the store is writable by the agent).
@@ -364,7 +392,7 @@ impl Store {
         //    case-insensitive disk `README` left for later would be the just restored `Readme`.
         //    Delete only files we would have tracked (small, text, not ignored); never touch the rest.
         for (rel, path) in self.scan() {
-            if snap.entries.contains_key(&rel) || !in_scope(&rel, scope) || was_ignored(&path) || self.readable(&path).is_none() {
+            if snap.entries.contains_key(&rel) || snap.skipped.contains(&rel) || !in_scope(&rel, scope) || was_ignored(&path) || self.readable(&path).is_none() {
                 continue;
             }
             fs::remove_file(&path)?;
@@ -390,7 +418,8 @@ impl Store {
         let snaps = self.list()?;
         let cut = snaps.len().saturating_sub(keep);
         for s in &snaps[..cut] {
-            fs::remove_file(self.dir().join("snaps").join(format!("{:08}", s.id)))?;
+            fs::remove_file(self.snap_path(s.id))?;
+            let _ = fs::remove_file(self.snap_path(s.id).with_extension("skipped")); // missing in old stores
         }
         let live: std::collections::HashSet<&String> =
             snaps[cut..].iter().flat_map(|s| s.entries.values().map(|(_, h)| h)).collect();
@@ -466,7 +495,8 @@ fn parse_snap(p: &Path) -> Option<Snap> {
         }
         entries.insert(path.to_string(), (u32::from_str_radix(m, 8).ok()? & 0o777, h.to_string()));
     }
-    Some(Snap { id, time, label, entries })
+    let skipped = fs::read_to_string(p.with_extension("skipped")).unwrap_or_default().lines().map(String::from).collect();
+    Some(Snap { id, time, label, entries, skipped })
 }
 
 #[cfg(test)]
