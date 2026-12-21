@@ -98,6 +98,10 @@ fn is_binary(data: &[u8]) -> bool {
     data[..data.len().min(8192)].contains(&0)
 }
 
+fn is_ignore_file(rel: &str) -> bool {
+    matches!(rel.rsplit('/').next(), Some(".gitignore" | ".ignore"))
+}
+
 fn in_scope(path: &str, scope: Option<&str>) -> bool {
     match scope {
         None => true,
@@ -332,11 +336,23 @@ impl Store {
             }
             Ok(!same as usize)
         };
+        // Restoring one folder leaves a changed or deleted .gitignore above it as it is, so ask the snapshot's own rules too.
+        let mut rules = vec![];
+        if scope.is_some() {
+            for (rel, (_, hash)) in snap.entries.iter().filter(|(p, _)| is_ignore_file(p)) {
+                let mut b = ignore::gitignore::GitignoreBuilder::new(self.root.join(rel).parent().unwrap_or(&self.root));
+                for l in String::from_utf8_lossy(&self.read_obj(hash)?).lines() {
+                    let _ = b.add_line(None, l); // git skips a bad pattern as well
+                }
+                rules.extend(b.build());
+            }
+        }
+        let was_ignored = |p: &Path| rules.iter().any(|g| p.starts_with(g.path()) && g.matched_path_or_any_parents(p, false).is_ignore());
         let (mut w, mut d) = (0, 0);
         // 1. ignore files first, or files they protect would look like new files in step 2.
         //    One that is blocked by something step 2 removes is written in step 3.
         for (rel, (mode, hash)) in &wanted {
-            if matches!(rel.rsplit('/').next(), Some(".gitignore" | ".ignore")) {
+            if is_ignore_file(rel) {
                 w += put(rel, *mode, hash).unwrap_or(0);
             }
         }
@@ -344,7 +360,7 @@ impl Store {
         //    case-insensitive disk `README` left for later would be the just restored `Readme`.
         //    Delete only files we would have tracked (small, text, not ignored); never touch the rest.
         for (rel, path) in self.scan() {
-            if snap.entries.contains_key(&rel) || !in_scope(&rel, scope) || self.readable(&path).is_none() {
+            if snap.entries.contains_key(&rel) || !in_scope(&rel, scope) || was_ignored(&path) || self.readable(&path).is_none() {
                 continue;
             }
             fs::remove_file(&path)?;

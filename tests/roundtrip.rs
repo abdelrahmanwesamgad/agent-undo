@@ -76,6 +76,23 @@ fn deleted_gitignore_does_not_get_ignored_files_deleted() {
 }
 
 #[test]
+fn restoring_one_folder_keeps_files_the_snapshot_ignored() {
+    let d = tempdir().unwrap();
+    let st = Store::new(d.path().into(), DEFAULT_MAX_SIZE);
+    for (p, c) in [(".gitignore", "local.txt\ncache/\n"), ("src/a", "1\n"), ("src/local.txt", "mine\n"), ("src/cache/c", "c\n")] {
+        put(d.path(), p, c.as_bytes());
+    }
+    let id = st.snapshot("t").unwrap().unwrap().id;
+    fs::remove_file(d.path().join(".gitignore")).unwrap();
+    put(d.path(), "src/a", b"2\n");
+    put(d.path(), "src/new.txt", b"agent\n");
+    st.restore(id, Some("src")).unwrap();
+    let t = tree(d.path());
+    assert_eq!(t.keys().collect::<Vec<_>>(), ["src/a", "src/cache/c", "src/local.txt"]);
+    assert_eq!(t["src/a"], b"1\n");
+}
+
+#[test]
 fn random_changes() {
     let n = std::env::var("FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
     let seed = std::cell::Cell::new(0x9E37_79B9_7F4A_7C15u64);
