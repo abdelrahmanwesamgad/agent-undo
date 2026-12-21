@@ -4,7 +4,7 @@ Snapshot and restore your working tree around AI coding agents. One static Rust 
 
 Agents (Codex, Claude Code, Cursor, anything) delete untracked files, overwrite uncommitted work, and edit files through `sed`/heredocs that built-in rewind features do not track. `agent-undo` watches the directory itself, so it does not matter which tool or which command changed a file.
 
-Status: early MVP, v0.1. Tested on macOS only (see "Not done").
+Status: early MVP, v0.1. Tests run on macOS and Linux (see "Not done").
 
 ## 20-second demo
 
@@ -60,7 +60,7 @@ cargo test
 - Every snapshot re-reads and re-hashes the whole tree (5000 small files: about 0.7 s first run, 0.1 s with a warm cache; large repos will be slower).
 - No compression, no per-file mtime cache, file names containing tab/newline are skipped, symlinks are not tracked.
 - `watch` re-snapshots the whole tree on any event; it cannot say which process changed a file, so it cannot attribute changes to a specific agent turn.
-- Tested on macOS only. Linux/Windows untested.
+- Windows untested.
 - The store sits inside the directory an agent can write to. Restore treats it as untrusted: manifest paths must stay inside the root (no `..`, absolute paths, `.git` or the store itself), objects are checked against their SHA-256 name, setuid/setgid bits are dropped, restore does not write through symlinks (checked, not race-free), and the store is mode 0700. An agent can still delete or replace the whole store; there is no integrity protection against that.
 - Restored directories get default permissions (directory modes are not recorded). Terminal escapes in labels and file names are replaced when printed; file content shown by `diff` is printed raw.
 - A snapshot taken mid-write by the agent can capture a half-written file; the next one fixes it.
