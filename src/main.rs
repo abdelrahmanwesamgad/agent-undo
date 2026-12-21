@@ -1,4 +1,4 @@
-use agent_undo::{find_root, fmt_time, Store, DEFAULT_MAX_SIZE, DIR};
+use agent_undo::{clean, find_root, fmt_time, Store, DEFAULT_MAX_SIZE, DIR};
 use notify::{RecursiveMode, Watcher};
 use std::process::{Command, ExitCode};
 use std::sync::mpsc;
@@ -72,7 +72,7 @@ fn main() -> ExitCode {
 
 fn snap_msg(st: &Store, label: &str) -> std::io::Result<()> {
     match st.snapshot(label)? {
-        Some(s) => println!("snapshot {} ({} files) {}", s.id, s.entries.len(), s.label),
+        Some(s) => println!("snapshot {} ({} files) {}", s.id, s.entries.len(), clean(&s.label)),
         None => println!("no changes"),
     }
     Ok(())
@@ -118,7 +118,7 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
             let mut prev = None;
             for s in &snaps {
                 let n = Store::changes(prev, s).len();
-                println!("{:>4}  {}  {:>3} changed  {}", s.id, fmt_time(s.time), n, s.label);
+                println!("{:>4}  {}  {:>3} changed  {}", s.id, fmt_time(s.time), n, clean(&s.label));
                 prev = Some(s);
             }
             if snaps.is_empty() {
@@ -131,7 +131,7 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
             let new = snaps.iter().find(|s| s.id == id).ok_or_else(|| bad("no such snapshot"))?;
             let old = snaps.iter().rev().find(|s| s.id < id);
             for (k, p) in Store::changes(old, new) {
-                println!("{k} {p}");
+                println!("{k} {}", clean(&p));
             }
             print!("{}", st.diff(old, new)?);
         }

@@ -68,6 +68,32 @@ pub fn find_root(from: &Path) -> Option<PathBuf> {
     from.ancestors().find(|a| a.join(DIR).is_dir()).map(Path::to_path_buf)
 }
 
+/// Control characters (ESC, newline, ...) are replaced so snapshot labels and file names cannot inject terminal sequences.
+pub fn clean(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+fn valid_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A manifest path must be relative, inside the root, and never point into `.git` or our own store.
+fn safe_rel(rel: &str) -> bool {
+    !rel.is_empty() && rel.split('/').all(|c| !matches!(c, "" | "." | ".." | ".git" | DIR) && !c.contains('\\'))
+}
+
+fn private_write(p: &Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(p)?.write_all(data)
+}
+
 fn is_binary(data: &[u8]) -> bool {
     data[..data.len().min(8192)].contains(&0)
 }
@@ -114,8 +140,8 @@ impl Store {
                 Ok(r) => r.to_string_lossy().replace('\\', "/"),
                 Err(_) => continue,
             };
-            // shortcut: names with tab/newline would break the manifest format; skipped.
-            if rel.contains('\t') || rel.contains('\n') {
+            // shortcut: names with control characters (tab, newline, CR, ESC) would break the manifest or the terminal; skipped.
+            if rel.chars().any(char::is_control) {
                 continue;
             }
             out.push((rel, e.into_path()));
@@ -126,7 +152,8 @@ impl Store {
     /// Read a file if it is small and text; None means "not tracked by us".
     fn readable(&self, p: &Path) -> Option<(Vec<u8>, u32)> {
         let md = fs::symlink_metadata(p).ok()?;
-        if md.len() > self.max_size {
+        // a file swapped for a symlink after the walk must not be followed into the store
+        if !md.file_type().is_file() || md.len() > self.max_size {
             return None;
         }
         let data = fs::read(p).ok()?;
@@ -166,6 +193,8 @@ impl Store {
     /// Snapshot the tree. Returns None when nothing changed since the latest snapshot.
     pub fn snapshot(&self, label: &str) -> io::Result<Option<Snap>> {
         fs::create_dir_all(self.dir().join("snaps"))?;
+        // copies of 0600 files (.env, keys) live here: keep the store owner-only
+        set_mode(&self.dir(), 0o700);
         let mut entries = Entries::new();
         for (rel, path) in self.scan() {
             let Some((data, mode)) = self.readable(&path) else { continue };
@@ -174,7 +203,7 @@ impl Store {
             if !op.exists() {
                 fs::create_dir_all(op.parent().unwrap())?;
                 let tmp = op.with_extension("tmp");
-                fs::write(&tmp, &data)?;
+                private_write(&tmp, &data)?;
                 fs::rename(&tmp, &op)?;
             }
             entries.insert(rel, (mode, hash));
@@ -184,7 +213,10 @@ impl Store {
             return Ok(None);
         }
         let snap = Snap {
-            id: snaps.last().map_or(1, |l| l.id + 1),
+            id: match snaps.last() {
+                None => 1,
+                Some(l) => l.id.checked_add(1).ok_or_else(|| io::Error::other("snapshot id overflow"))?,
+            },
             time: now(),
             label: label.replace('\n', " "),
             entries,
@@ -195,13 +227,57 @@ impl Store {
         }
         let f = self.dir().join("snaps").join(format!("{:08}", snap.id));
         let tmp = f.with_extension("tmp");
-        fs::write(&tmp, text)?;
+        private_write(&tmp, text.as_bytes())?;
         fs::rename(&tmp, &f)?;
         Ok(Some(snap))
     }
 
+    /// Read an object and check it still hashes to its name (the store is writable by the agent).
     pub fn read_obj(&self, hash: &str) -> io::Result<Vec<u8>> {
-        fs::read(self.obj_path(hash))
+        if !valid_hash(hash) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad object id"));
+        }
+        let data = fs::read(self.obj_path(hash))?;
+        let got: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
+        if got != hash {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("object {hash} is corrupt or was modified")));
+        }
+        Ok(data)
+    }
+
+    /// Write `data` at `rel` under the root without following symlinks: parent directories must be real
+    /// directories, and the file is renamed into place so a symlink at the target is replaced, not written through.
+    /// shortcut: a race between the check and the rename is still possible; std has no openat/O_NOFOLLOW walk.
+    fn write_restored(&self, rel: &str, data: &[u8], mode: u32) -> io::Result<()> {
+        let parts: Vec<&str> = rel.split('/').collect();
+        let mut cur = self.root.clone();
+        for c in &parts[..parts.len() - 1] {
+            cur.push(c);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("refusing to restore through {}: not a real directory", clean(&cur.display().to_string())))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&cur)?,
+                Err(e) => return Err(e),
+            }
+        }
+        let target = self.root.join(rel);
+        let tmp = target.with_file_name(format!(".agent-undo-restore-{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        {
+            use std::io::Write;
+            let mut o = fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.mode(mode & 0o777); // never wider than intended, even before the explicit chmod below
+            }
+            o.open(&tmp)?.write_all(data)?;
+        }
+        set_mode(&tmp, mode & 0o777);
+        fs::rename(&tmp, &target).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
     }
 
     /// Restore the tree (or just `scope`) to snapshot `id`. Takes a safety snapshot first,
@@ -213,14 +289,12 @@ impl Store {
         for (rel, (mode, hash)) in snap.entries.iter().filter(|(p, _)| in_scope(p, scope)) {
             let target = self.root.join(rel);
             let data = self.read_obj(hash)?;
-            if fs::read(&target).ok().as_deref() == Some(&data[..]) {
+            let same = fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file() && mode_of(&m) == *mode)
+                && fs::read(&target).ok().as_deref() == Some(&data[..]);
+            if same {
                 continue;
             }
-            if let Some(par) = target.parent() {
-                fs::create_dir_all(par)?;
-            }
-            fs::write(&target, &data)?;
-            set_mode(&target, *mode);
+            self.write_restored(rel, &data, *mode)?;
             w += 1;
         }
         // Delete only files we would have tracked (small, text, not ignored); never touch the rest.
@@ -299,8 +373,8 @@ impl Store {
                 }
             };
             let (a, b) = (text(old)?, text(Some(new))?);
-            let (an, bn) = (if kind == 'A' { "/dev/null".into() } else { format!("a/{p}") },
-                            if kind == 'D' { "/dev/null".into() } else { format!("b/{p}") });
+            let (an, bn) = (if kind == 'A' { "/dev/null".into() } else { format!("a/{}", clean(&p)) },
+                            if kind == 'D' { "/dev/null".into() } else { format!("b/{}", clean(&p)) });
             out.push_str(&similar::TextDiff::from_lines(&a, &b).unified_diff().header(&an, &bn).to_string());
         }
         Ok(out)
@@ -317,7 +391,11 @@ fn parse_snap(p: &Path) -> Option<Snap> {
     for l in lines {
         let mut it = l.splitn(3, '\t');
         let (m, h, path) = (it.next()?, it.next()?, it.next()?);
-        entries.insert(path.to_string(), (u32::from_str_radix(m, 8).ok()?, h.to_string()));
+        // the manifest is untrusted: drop the whole snapshot if any entry could escape the root or the store
+        if !safe_rel(path) || !valid_hash(h) {
+            return None;
+        }
+        entries.insert(path.to_string(), (u32::from_str_radix(m, 8).ok()? & 0o777, h.to_string()));
     }
     Some(Snap { id, time, label, entries })
 }
