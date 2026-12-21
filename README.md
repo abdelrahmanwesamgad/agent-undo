@@ -1,0 +1,66 @@
+# agent-undo
+
+Snapshot and restore your working tree around AI coding agents. One static Rust binary, no git required.
+
+Agents (Codex, Claude Code, Cursor, anything) delete untracked files, overwrite uncommitted work, and edit files through `sed`/heredocs that built-in rewind features do not track. `agent-undo` watches the directory itself, so it does not matter which tool or which command changed a file.
+
+Status: early MVP, v0.1. Tested on macOS only (see "Not done").
+
+## 20-second demo
+
+```console
+$ echo "my unsaved draft" > draft.txt            # untracked, never committed
+$ agent-undo run -- sh -c 'python3 -c "import os; os.remove(\"draft.txt\")"; echo oops > main.py'
+snapshot 1 (1 files) before: sh -c ...
+snapshot 2 (1 files) after: sh -c ...
+$ agent-undo log
+   1  2026-12-21 14:28:02    1 changed  before: ...
+   2  2026-12-21 14:28:02    2 changed  after: ...
+$ agent-undo diff 2
+D draft.txt
+A main.py
+$ agent-undo restore 1
+restored snapshot 1: 1 written, 1 deleted
+$ cat draft.txt
+my unsaved draft
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `agent-undo snap [label]` | snapshot now (no-op if nothing changed) |
+| `agent-undo watch` | run in a second terminal; snapshots 500 ms after each burst of file changes |
+| `agent-undo run -- <cmd>` | snapshot, run the command, snapshot again; passes through the exit code |
+| `agent-undo log` | list snapshots with number of changed files |
+| `agent-undo diff <id>` | unified diff of snapshot `<id>` against the one before it |
+| `agent-undo restore <id> [path]` | restore everything (or one path) as of `<id>`; files created since are removed |
+| `agent-undo gc [--keep N]` | keep the newest N snapshots (default 50), delete unreferenced data |
+
+`--max-size <bytes>` (default 1 MB) skips big files. Binary files (NUL byte in first 8 KB) are skipped. `.gitignore` / `.ignore` are respected even outside a git repo. Skipped files are never deleted by `restore`. Every `restore` first takes a safety snapshot, so a restore can be undone.
+
+Snapshots are stored in `./.agent-undo/` (content-addressed, SHA-256, uncompressed). Add it to `.gitignore`.
+
+## Use with an agent
+
+Simplest: run `agent-undo watch` next to the agent. After a bad turn: `agent-undo log`, pick the snapshot from before it, `agent-undo restore <id>`.
+
+Hook-based (untested with the real agents, written from their documented hook model): call `agent-undo snap "turn"` from a "before each prompt" hook (Claude Code `UserPromptSubmit`, Codex equivalent) so every turn has a clean restore point.
+
+## Build
+
+```
+cargo build --release   # ~1.3 MB binary
+cargo test
+```
+
+## Not done / limits
+
+- Only text files up to the size limit are protected; large and binary files are not.
+- Every snapshot re-reads and re-hashes the whole tree (5000 small files: about 0.7 s first run, 0.1 s with a warm cache; large repos will be slower).
+- No compression, no per-file mtime cache, file names containing tab/newline are skipped, symlinks are not tracked.
+- `watch` re-snapshots the whole tree on any event; it cannot say which process changed a file, so it cannot attribute changes to a specific agent turn.
+- Tested on macOS only. Linux/Windows untested.
+- A snapshot taken mid-write by the agent can capture a half-written file; the next one fixes it.
+
+MIT licensed.

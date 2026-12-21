@@ -1,0 +1,157 @@
+use agent_undo::{find_root, fmt_time, Store, DEFAULT_MAX_SIZE, DIR};
+use notify::{RecursiveMode, Watcher};
+use std::process::{Command, ExitCode};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const HELP: &str = "agent-undo: snapshot/restore your working tree around AI coding agents
+
+USAGE:
+  agent-undo snap [label]           take a snapshot now
+  agent-undo watch                  snapshot on every burst of file changes (Ctrl-C to stop)
+  agent-undo run -- <cmd...>        snapshot, run cmd, snapshot again
+  agent-undo log                    list snapshots
+  agent-undo diff <id>              what snapshot <id> changed vs the one before it
+  agent-undo restore <id> [path]    put the tree (or one path) back as of <id>
+  agent-undo gc [--keep N]          drop old snapshots (default keep 50) and unused data
+
+OPTIONS (snap/watch/run/restore):
+  --max-size <bytes>                skip files bigger than this (default 1000000)
+
+Snapshots live in ./.agent-undo. .gitignore is respected; binary files are skipped.";
+
+fn die(msg: impl std::fmt::Display) -> ExitCode {
+    eprintln!("agent-undo: {msg}");
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Everything after `--` belongs to `run`; only parse our flags before it.
+    let split = args.iter().position(|a| a == "--");
+    let tail: Vec<String> = split.map(|i| args.split_off(i + 1)).unwrap_or_default();
+    if split.is_some() {
+        args.pop();
+    }
+    let mut max_size = DEFAULT_MAX_SIZE;
+    let mut keep = 50usize;
+    let mut pos = vec![];
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--max-size" | "--keep" => {
+                let Some(v) = it.next().and_then(|v| v.parse::<u64>().ok()) else {
+                    return die(format!("{a} needs a number"));
+                };
+                if a == "--keep" { keep = v as usize } else { max_size = v }
+            }
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            _ => pos.push(a),
+        }
+    }
+    let Some(cmd) = pos.first().cloned() else {
+        println!("{HELP}");
+        return ExitCode::from(2);
+    };
+    let cwd = std::env::current_dir().expect("cwd");
+    let creates = matches!(cmd.as_str(), "snap" | "watch" | "run");
+    let root = match find_root(&cwd) {
+        Some(r) => r,
+        None if creates => cwd.clone(),
+        None => return die("no .agent-undo here; run `agent-undo snap` first"),
+    };
+    let st = Store::new(root, max_size);
+    match run(&st, &cmd, &pos[1..], &tail, keep) {
+        Ok(code) => code,
+        Err(e) => die(e),
+    }
+}
+
+fn snap_msg(st: &Store, label: &str) -> std::io::Result<()> {
+    match st.snapshot(label)? {
+        Some(s) => println!("snapshot {} ({} files) {}", s.id, s.entries.len(), s.label),
+        None => println!("no changes"),
+    }
+    Ok(())
+}
+
+fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> std::io::Result<ExitCode> {
+    let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
+    match cmd {
+        "snap" => snap_msg(st, &pos.join(" ").trim().to_string().pipe(|l| if l.is_empty() { "manual".into() } else { l }))?,
+        "run" => {
+            if tail.is_empty() {
+                return Err(bad("usage: agent-undo run -- <cmd...>"));
+            }
+            let line = tail.join(" ");
+            snap_msg(st, &format!("before: {line}"))?;
+            let status = Command::new(&tail[0]).args(&tail[1..]).status()?;
+            snap_msg(st, &format!("after: {line}"))?;
+            return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
+        }
+        "watch" => {
+            snap_msg(st, "watch start")?;
+            let (tx, rx) = mpsc::channel();
+            let mut w = notify::recommended_watcher(tx).map_err(|e| bad(&e.to_string()))?;
+            w.watch(&st.root, RecursiveMode::Recursive).map_err(|e| bad(&e.to_string()))?;
+            println!("watching {} (Ctrl-C to stop)", st.root.display());
+            let relevant = |e: &notify::Result<notify::Event>| match e {
+                Ok(ev) => ev.paths.iter().any(|p| {
+                    !p.components().any(|c| c.as_os_str() == DIR || c.as_os_str() == ".git")
+                }),
+                Err(_) => false,
+            };
+            while let Ok(ev) = rx.recv() {
+                if !relevant(&ev) {
+                    continue;
+                }
+                // debounce: wait until 500 ms pass with no further events
+                while rx.recv_timeout(Duration::from_millis(500)).is_ok() {}
+                snap_msg(st, "watch")?;
+            }
+        }
+        "log" => {
+            let snaps = st.list()?;
+            let mut prev = None;
+            for s in &snaps {
+                let n = Store::changes(prev, s).len();
+                println!("{:>4}  {}  {:>3} changed  {}", s.id, fmt_time(s.time), n, s.label);
+                prev = Some(s);
+            }
+            if snaps.is_empty() {
+                println!("no snapshots");
+            }
+        }
+        "diff" => {
+            let id: u32 = pos.first().and_then(|s| s.parse().ok()).ok_or_else(|| bad("usage: diff <id>"))?;
+            let snaps = st.list()?;
+            let new = snaps.iter().find(|s| s.id == id).ok_or_else(|| bad("no such snapshot"))?;
+            let old = snaps.iter().rev().find(|s| s.id < id);
+            for (k, p) in Store::changes(old, new) {
+                println!("{k} {p}");
+            }
+            print!("{}", st.diff(old, new)?);
+        }
+        "restore" => {
+            let id: u32 = pos.first().and_then(|s| s.parse().ok()).ok_or_else(|| bad("usage: restore <id> [path]"))?;
+            let (w, d) = st.restore(id, pos.get(1).map(String::as_str))?;
+            println!("restored snapshot {id}: {w} written, {d} deleted (undo with the 'pre-restore' snapshot)");
+        }
+        "gc" => {
+            let (s, o) = st.gc(keep)?;
+            println!("removed {s} snapshots, {o} objects");
+        }
+        _ => return Err(bad(&format!("unknown command {cmd}; try --help"))),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+trait Pipe: Sized {
+    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        f(self)
+    }
+}
+impl<T> Pipe for T {}

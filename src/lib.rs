@@ -1,0 +1,348 @@
+//! Core: content-addressed snapshots of a working tree under `<root>/.agent-undo`.
+use ignore::WalkBuilder;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DIR: &str = ".agent-undo";
+pub const DEFAULT_MAX_SIZE: u64 = 1_000_000;
+
+/// path (relative, '/' separated) -> (unix mode, sha256 hex)
+pub type Entries = BTreeMap<String, (u32, String)>;
+
+#[derive(Debug, Clone)]
+pub struct Snap {
+    pub id: u32,
+    pub time: u64,
+    pub label: String,
+    pub entries: Entries,
+}
+
+pub struct Store {
+    pub root: PathBuf,
+    pub max_size: u64,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn mode_of(m: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    m.permissions().mode() & 0o777
+}
+#[cfg(not(unix))]
+fn mode_of(_: &fs::Metadata) -> u32 {
+    0o644
+}
+
+#[cfg(unix)]
+fn set_mode(p: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode));
+}
+#[cfg(not(unix))]
+fn set_mode(_: &Path, _: u32) {}
+
+/// "YYYY-MM-DD HH:MM:SS" UTC.
+pub fn fmt_time(t: u64) -> String {
+    let (days, s) = ((t / 86400) as i64, t % 86400);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+}
+
+/// Nearest ancestor of `from` that has a `.agent-undo` dir.
+pub fn find_root(from: &Path) -> Option<PathBuf> {
+    from.ancestors().find(|a| a.join(DIR).is_dir()).map(Path::to_path_buf)
+}
+
+fn is_binary(data: &[u8]) -> bool {
+    data[..data.len().min(8192)].contains(&0)
+}
+
+fn in_scope(path: &str, scope: Option<&str>) -> bool {
+    match scope {
+        None => true,
+        Some(s) => {
+            let s = s.trim_end_matches('/');
+            path == s || path.starts_with(&format!("{s}/"))
+        }
+    }
+}
+
+impl Store {
+    pub fn new(root: PathBuf, max_size: u64) -> Self {
+        Store { root, max_size }
+    }
+    fn dir(&self) -> PathBuf {
+        self.root.join(DIR)
+    }
+
+    /// Files that would be snapshotted: .gitignore/.ignore respected (git repo or not),
+    /// symlinks skipped, `.git` and our own store skipped. Size/binary filtering happens when reading.
+    fn scan(&self) -> Vec<(String, PathBuf)> {
+        let mut out = vec![];
+        let walk = WalkBuilder::new(&self.root)
+            .hidden(false)
+            .require_git(false)
+            .filter_entry(|e| {
+                let n = e.file_name();
+                n != ".git" && n != DIR
+            })
+            .build();
+        for e in walk.flatten() {
+            let ft = match e.file_type() {
+                Some(f) => f,
+                None => continue,
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let rel = match e.path().strip_prefix(&self.root) {
+                Ok(r) => r.to_string_lossy().replace('\\', "/"),
+                Err(_) => continue,
+            };
+            // shortcut: names with tab/newline would break the manifest format; skipped.
+            if rel.contains('\t') || rel.contains('\n') {
+                continue;
+            }
+            out.push((rel, e.into_path()));
+        }
+        out
+    }
+
+    /// Read a file if it is small and text; None means "not tracked by us".
+    fn readable(&self, p: &Path) -> Option<(Vec<u8>, u32)> {
+        let md = fs::symlink_metadata(p).ok()?;
+        if md.len() > self.max_size {
+            return None;
+        }
+        let data = fs::read(p).ok()?;
+        if is_binary(&data) {
+            return None;
+        }
+        Some((data, mode_of(&md)))
+    }
+
+    fn obj_path(&self, hash: &str) -> PathBuf {
+        self.dir().join("objects").join(&hash[..2]).join(&hash[2..])
+    }
+
+    pub fn list(&self) -> io::Result<Vec<Snap>> {
+        let d = self.dir().join("snaps");
+        let mut snaps = vec![];
+        if !d.is_dir() {
+            return Ok(snaps);
+        }
+        for e in fs::read_dir(d)? {
+            let e = e?;
+            if let Some(s) = parse_snap(&e.path()) {
+                snaps.push(s);
+            }
+        }
+        snaps.sort_by_key(|s| s.id);
+        Ok(snaps)
+    }
+
+    pub fn get(&self, id: u32) -> io::Result<Snap> {
+        self.list()?
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no snapshot {id}")))
+    }
+
+    /// Snapshot the tree. Returns None when nothing changed since the latest snapshot.
+    pub fn snapshot(&self, label: &str) -> io::Result<Option<Snap>> {
+        fs::create_dir_all(self.dir().join("snaps"))?;
+        let mut entries = Entries::new();
+        for (rel, path) in self.scan() {
+            let Some((data, mode)) = self.readable(&path) else { continue };
+            let hash: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
+            let op = self.obj_path(&hash);
+            if !op.exists() {
+                fs::create_dir_all(op.parent().unwrap())?;
+                let tmp = op.with_extension("tmp");
+                fs::write(&tmp, &data)?;
+                fs::rename(&tmp, &op)?;
+            }
+            entries.insert(rel, (mode, hash));
+        }
+        let snaps = self.list()?;
+        if snaps.last().is_some_and(|l| l.entries == entries) {
+            return Ok(None);
+        }
+        let snap = Snap {
+            id: snaps.last().map_or(1, |l| l.id + 1),
+            time: now(),
+            label: label.replace('\n', " "),
+            entries,
+        };
+        let mut text = format!("{}\n{}\n", snap.time, snap.label);
+        for (p, (m, h)) in &snap.entries {
+            text.push_str(&format!("{m:o}\t{h}\t{p}\n"));
+        }
+        let f = self.dir().join("snaps").join(format!("{:08}", snap.id));
+        let tmp = f.with_extension("tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &f)?;
+        Ok(Some(snap))
+    }
+
+    pub fn read_obj(&self, hash: &str) -> io::Result<Vec<u8>> {
+        fs::read(self.obj_path(hash))
+    }
+
+    /// Restore the tree (or just `scope`) to snapshot `id`. Takes a safety snapshot first,
+    /// so a restore can itself be undone. Returns (written, deleted).
+    pub fn restore(&self, id: u32, scope: Option<&str>) -> io::Result<(usize, usize)> {
+        let snap = self.get(id)?;
+        self.snapshot(&format!("pre-restore {id}"))?;
+        let (mut w, mut d) = (0, 0);
+        for (rel, (mode, hash)) in snap.entries.iter().filter(|(p, _)| in_scope(p, scope)) {
+            let target = self.root.join(rel);
+            let data = self.read_obj(hash)?;
+            if fs::read(&target).ok().as_deref() == Some(&data[..]) {
+                continue;
+            }
+            if let Some(par) = target.parent() {
+                fs::create_dir_all(par)?;
+            }
+            fs::write(&target, &data)?;
+            set_mode(&target, *mode);
+            w += 1;
+        }
+        // Delete only files we would have tracked (small, text, not ignored); never touch the rest.
+        for (rel, path) in self.scan() {
+            if snap.entries.contains_key(&rel) || !in_scope(&rel, scope) || self.readable(&path).is_none() {
+                continue;
+            }
+            fs::remove_file(&path)?;
+            d += 1;
+            let mut p = path.parent();
+            while let Some(dir) = p {
+                if dir == self.root || fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                p = dir.parent();
+            }
+        }
+        Ok((w, d))
+    }
+
+    /// Keep the newest `keep` snapshots, drop the rest and any unreferenced objects.
+    /// Returns (snapshots removed, objects removed).
+    pub fn gc(&self, keep: usize) -> io::Result<(usize, usize)> {
+        let snaps = self.list()?;
+        let cut = snaps.len().saturating_sub(keep);
+        for s in &snaps[..cut] {
+            fs::remove_file(self.dir().join("snaps").join(format!("{:08}", s.id)))?;
+        }
+        let live: std::collections::HashSet<&String> =
+            snaps[cut..].iter().flat_map(|s| s.entries.values().map(|(_, h)| h)).collect();
+        let mut objs = 0;
+        let od = self.dir().join("objects");
+        if od.is_dir() {
+            for sub in fs::read_dir(&od)? {
+                let sub = sub?.path();
+                let prefix = sub.file_name().unwrap().to_string_lossy().to_string();
+                for f in fs::read_dir(&sub)? {
+                    let f = f?.path();
+                    let hash = format!("{prefix}{}", f.file_name().unwrap().to_string_lossy());
+                    if !live.contains(&hash) {
+                        fs::remove_file(&f)?;
+                        objs += 1;
+                    }
+                }
+                let _ = fs::remove_dir(&sub);
+            }
+        }
+        Ok((cut, objs))
+    }
+
+    /// Changes from `old` (None = empty) to `new`: (A|M|D, path).
+    pub fn changes(old: Option<&Snap>, new: &Snap) -> Vec<(char, String)> {
+        let empty = Entries::new();
+        let o = old.map_or(&empty, |s| &s.entries);
+        let mut v = vec![];
+        for (p, (_, h)) in &new.entries {
+            match o.get(p) {
+                None => v.push(('A', p.clone())),
+                Some((_, oh)) if oh != h => v.push(('M', p.clone())),
+                _ => {}
+            }
+        }
+        v.extend(o.keys().filter(|p| !new.entries.contains_key(*p)).map(|p| ('D', p.clone())));
+        v.sort_by(|a, b| a.1.cmp(&b.1));
+        v
+    }
+
+    /// Unified diff of snapshot `new` against `old` (None = empty).
+    pub fn diff(&self, old: Option<&Snap>, new: &Snap) -> io::Result<String> {
+        let mut out = String::new();
+        for (kind, p) in Self::changes(old, new) {
+            let text = |s: Option<&Snap>| -> io::Result<String> {
+                match s.and_then(|s| s.entries.get(&p)) {
+                    Some((_, h)) => Ok(String::from_utf8_lossy(&self.read_obj(h)?).into_owned()),
+                    None => Ok(String::new()),
+                }
+            };
+            let (a, b) = (text(old)?, text(Some(new))?);
+            let (an, bn) = (if kind == 'A' { "/dev/null".into() } else { format!("a/{p}") },
+                            if kind == 'D' { "/dev/null".into() } else { format!("b/{p}") });
+            out.push_str(&similar::TextDiff::from_lines(&a, &b).unified_diff().header(&an, &bn).to_string());
+        }
+        Ok(out)
+    }
+}
+
+fn parse_snap(p: &Path) -> Option<Snap> {
+    let id: u32 = p.file_name()?.to_str()?.parse().ok()?;
+    let text = fs::read_to_string(p).ok()?;
+    let mut lines = text.lines();
+    let time = lines.next()?.parse().ok()?;
+    let label = lines.next()?.to_string();
+    let mut entries = Entries::new();
+    for l in lines {
+        let mut it = l.splitn(3, '\t');
+        let (m, h, path) = (it.next()?, it.next()?, it.next()?);
+        entries.insert(path.to_string(), (u32::from_str_radix(m, 8).ok()?, h.to_string()));
+    }
+    Some(Snap { id, time, label, entries })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_format() {
+        assert_eq!(fmt_time(0), "1970-01-01 00:00:00");
+        assert_eq!(fmt_time(1_700_000_000), "2023-11-14 22:13:20");
+    }
+
+    #[test]
+    fn scope_matching() {
+        assert!(in_scope("src/a.rs", Some("src")));
+        assert!(!in_scope("srcx/a.rs", Some("src")));
+        assert!(in_scope("a.rs", Some("a.rs")));
+        assert!(in_scope("x", None));
+    }
+
+    #[test]
+    fn binary_detect() {
+        assert!(is_binary(&[1, 0, 2]));
+        assert!(!is_binary(b"hello"));
+    }
+}

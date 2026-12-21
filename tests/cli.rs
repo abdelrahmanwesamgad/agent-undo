@@ -1,0 +1,125 @@
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+use tempfile::tempdir;
+
+fn au(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_agent-undo")).args(args).current_dir(dir).output().unwrap()
+}
+fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+#[test]
+fn untracked_file_survives_shell_deletion() {
+    let d = tempdir().unwrap();
+    fs::write(d.path().join("notes.txt"), "precious\n").unwrap(); // untracked, no git at all
+    let o = au(d.path(), &["run", "--", "sh", "-c", "rm notes.txt && echo new > other.txt"]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(!d.path().join("notes.txt").exists());
+    let log = out(&au(d.path(), &["log"]));
+    assert!(log.contains("before:") && log.contains("after:"), "{log}");
+    // snapshot 1 = before the command
+    let r = au(d.path(), &["restore", "1"]);
+    assert!(r.status.success(), "{r:?}");
+    assert_eq!(fs::read_to_string(d.path().join("notes.txt")).unwrap(), "precious\n");
+    assert!(!d.path().join("other.txt").exists(), "file created after snapshot is removed");
+}
+
+#[test]
+fn run_propagates_exit_code() {
+    let d = tempdir().unwrap();
+    assert_eq!(au(d.path(), &["run", "--", "sh", "-c", "exit 7"]).status.code(), Some(7));
+}
+
+#[test]
+fn restore_is_itself_undoable_and_path_scoped() {
+    let d = tempdir().unwrap();
+    fs::create_dir(d.path().join("src")).unwrap();
+    fs::write(d.path().join("src/a.txt"), "v1\n").unwrap();
+    fs::write(d.path().join("b.txt"), "b1\n").unwrap();
+    au(d.path(), &["snap", "start"]); // 1
+    fs::write(d.path().join("src/a.txt"), "v2\n").unwrap();
+    fs::write(d.path().join("b.txt"), "b2\n").unwrap();
+    au(d.path(), &["snap", "edited"]); // 2
+    fs::write(d.path().join("b.txt"), "b3 unsaved\n").unwrap(); // work not yet snapshotted
+    au(d.path(), &["restore", "1", "src"]); // safety snapshot 3 captures the unsaved work
+    assert_eq!(fs::read_to_string(d.path().join("src/a.txt")).unwrap(), "v1\n");
+    assert_eq!(fs::read_to_string(d.path().join("b.txt")).unwrap(), "b3 unsaved\n", "outside scope untouched");
+    let log = out(&au(d.path(), &["log"]));
+    assert!(log.contains("pre-restore 1"), "{log}");
+    au(d.path(), &["restore", "3"]);
+    assert_eq!(fs::read_to_string(d.path().join("src/a.txt")).unwrap(), "v2\n");
+    assert_eq!(fs::read_to_string(d.path().join("b.txt")).unwrap(), "b3 unsaved\n");
+}
+
+#[test]
+fn gitignore_binary_and_large_files_are_skipped_and_not_deleted() {
+    let d = tempdir().unwrap();
+    fs::write(d.path().join(".gitignore"), "secret.env\n").unwrap();
+    fs::write(d.path().join("secret.env"), "KEY=1\n").unwrap();
+    fs::write(d.path().join("img.bin"), [0u8, 1, 2, 3]).unwrap();
+    fs::write(d.path().join("big.txt"), "x".repeat(5000)).unwrap();
+    fs::write(d.path().join("a.txt"), "a\n").unwrap();
+    au(d.path(), &["snap", "--max-size", "1000"]);
+    let diff = out(&au(d.path(), &["diff", "1"]));
+    assert!(diff.contains("A a.txt"), "{diff}");
+    for skipped in ["secret.env", "img.bin", "big.txt"] {
+        assert!(!diff.contains(&format!("A {skipped}")), "{skipped} should be skipped: {diff}");
+    }
+    fs::write(d.path().join("new.txt"), "n\n").unwrap();
+    au(d.path(), &["restore", "1", "--max-size", "1000"]);
+    assert!(!d.path().join("new.txt").exists());
+    for kept in ["secret.env", "img.bin", "big.txt"] {
+        assert!(d.path().join(kept).exists(), "{kept} must survive a restore");
+    }
+}
+
+#[test]
+fn diff_shows_unified_hunks_and_no_change_makes_no_snapshot() {
+    let d = tempdir().unwrap();
+    fs::write(d.path().join("f.txt"), "one\ntwo\n").unwrap();
+    au(d.path(), &["snap"]);
+    assert!(out(&au(d.path(), &["snap"])).contains("no changes"));
+    fs::write(d.path().join("f.txt"), "one\nTWO\n").unwrap();
+    au(d.path(), &["snap"]);
+    let diff = out(&au(d.path(), &["diff", "2"]));
+    assert!(diff.contains("M f.txt") && diff.contains("-two") && diff.contains("+TWO"), "{diff}");
+}
+
+#[test]
+fn gc_keeps_newest_and_drops_unused_objects() {
+    let d = tempdir().unwrap();
+    for i in 0..4 {
+        fs::write(d.path().join("f.txt"), format!("v{i}\n")).unwrap();
+        au(d.path(), &["snap"]);
+    }
+    let g = out(&au(d.path(), &["gc", "--keep", "2"]));
+    assert!(g.contains("removed 2 snapshots, 2 objects"), "{g}");
+    let log = out(&au(d.path(), &["log"]));
+    assert_eq!(log.lines().count(), 2, "{log}");
+    // restoring a kept snapshot still works after gc
+    assert!(au(d.path(), &["restore", "3"]).status.success());
+    assert_eq!(fs::read_to_string(d.path().join("f.txt")).unwrap(), "v2\n");
+}
+
+#[test]
+fn watch_snapshots_on_change() {
+    let d = tempdir().unwrap();
+    fs::write(d.path().join("w.txt"), "0\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-undo"))
+        .arg("watch").current_dir(d.path()).stdout(std::process::Stdio::null()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    fs::write(d.path().join("w.txt"), "1\n").unwrap();
+    fs::write(d.path().join("created.txt"), "x\n").unwrap();
+    let t = Instant::now();
+    let mut ok = false;
+    while t.elapsed() < Duration::from_secs(10) {
+        if out(&au(d.path(), &["log"])).lines().count() >= 2 { ok = true; break; }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(ok, "watch produced no second snapshot");
+}
