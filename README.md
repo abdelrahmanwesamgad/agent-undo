@@ -14,6 +14,14 @@ cargo install --locked --git https://github.com/abdelrahmanwesamgad/agent-undo
 
 Needs [Rust](https://rustup.rs). Runs on macOS and Linux.
 
+Without Rust, download the release binary (macOS, or Linux on x86_64) and check it against its published checksum:
+
+```bash
+t=$(uname -m | sed s/arm64/aarch64/)-$([ "$(uname)" = Darwin ] && echo apple-darwin || echo unknown-linux-musl)
+curl -fsSL --remote-name-all https://github.com/abdelrahmanwesamgad/agent-undo/releases/latest/download/agent-undo-$t.tar.gz{,.sha256}
+shasum -a 256 -c agent-undo-$t.tar.gz.sha256 && tar -xzf agent-undo-$t.tar.gz && ./agent-undo --help
+```
+
 ## 20-second demo
 
 ```console
