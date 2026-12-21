@@ -108,6 +108,16 @@ fn in_scope(path: &str, scope: Option<&str>) -> bool {
     }
 }
 
+/// Remove `p` if it is a directory tree without any file. Symlinks count as files and are not followed.
+fn remove_empty_dirs(p: &Path) {
+    if fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
+        for e in fs::read_dir(p).into_iter().flatten().flatten() {
+            remove_empty_dirs(&e.path());
+        }
+        let _ = fs::remove_dir(p);
+    }
+}
+
 impl Store {
     pub fn new(root: PathBuf, max_size: u64) -> Self {
         Store { root, max_size }
@@ -282,6 +292,7 @@ impl Store {
             }
         }
         let target = self.root.join(rel);
+        remove_empty_dirs(&target); // in the way; a directory holding any file is left alone
         let tmp = target.with_file_name(format!(".agent-undo-restore-{}.tmp", std::process::id()));
         let _ = fs::remove_file(&tmp);
         {
@@ -306,19 +317,32 @@ impl Store {
     pub fn restore(&self, id: u32, scope: Option<&str>) -> io::Result<(usize, usize)> {
         let snap = self.get(id)?;
         self.snapshot(&format!("pre-restore {id}"))?;
-        let (mut w, mut d) = (0, 0);
-        for (rel, (mode, hash)) in snap.entries.iter().filter(|(p, _)| in_scope(p, scope)) {
+        let wanted: Vec<_> = snap.entries.iter().filter(|(p, _)| in_scope(p, scope)).collect();
+        // a missing or modified object must stop the restore before anything is touched
+        for (_, (_, hash)) in &wanted {
+            self.read_obj(hash)?;
+        }
+        let put = |rel: &str, mode: u32, hash: &str| -> io::Result<usize> {
             let target = self.root.join(rel);
             let data = self.read_obj(hash)?;
-            let same = fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file() && mode_of(&m) == *mode)
+            let same = fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file() && mode_of(&m) == mode)
                 && fs::read(&target).ok().as_deref() == Some(&data[..]);
-            if same {
-                continue;
+            if !same {
+                self.write_restored(rel, &data, mode)?;
             }
-            self.write_restored(rel, &data, *mode)?;
-            w += 1;
+            Ok(!same as usize)
+        };
+        let (mut w, mut d) = (0, 0);
+        // 1. ignore files first, or files they protect would look like new files in step 2.
+        //    One that is blocked by something step 2 removes is written in step 3.
+        for (rel, (mode, hash)) in &wanted {
+            if matches!(rel.rsplit('/').next(), Some(".gitignore" | ".ignore")) {
+                w += put(rel, *mode, hash).unwrap_or(0);
+            }
         }
-        // Delete only files we would have tracked (small, text, not ignored); never touch the rest.
+        // 2. Delete before writing: a new file may sit where a directory belongs (or the reverse), and on a
+        //    case-insensitive disk `README` left for later would be the just restored `Readme`.
+        //    Delete only files we would have tracked (small, text, not ignored); never touch the rest.
         for (rel, path) in self.scan() {
             if snap.entries.contains_key(&rel) || !in_scope(&rel, scope) || self.readable(&path).is_none() {
                 continue;
@@ -332,6 +356,10 @@ impl Store {
                 }
                 p = dir.parent();
             }
+        }
+        // 3. everything else
+        for (rel, (mode, hash)) in &wanted {
+            w += put(rel, *mode, hash)?;
         }
         Ok((w, d))
     }

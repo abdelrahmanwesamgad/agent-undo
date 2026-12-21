@@ -4,7 +4,7 @@ Snapshot and restore your working tree around AI coding agents. One static Rust 
 
 Agents (Codex, Claude Code, Cursor, anything) delete untracked files, overwrite uncommitted work, and edit files through `sed`/heredocs that built-in rewind features do not track. `agent-undo` watches the directory itself, so it does not matter which tool or which command changed a file.
 
-Status: early MVP, v0.1.1. Tests run on macOS and Linux (see "Not done").
+Status: early MVP, v0.1.2. Tests run on macOS and Linux (see "Not done").
 
 ## Install
 
@@ -66,7 +66,7 @@ cargo test
 
 - Only text files up to the size limit are protected; large and binary files are not. `snap`, `run` and `watch` name the files they left out (up to 5), including a gitignored top-level `.env`; other ignored files are not mentioned.
 - Every snapshot re-reads and re-hashes the whole tree (5000 small files: about 0.7 s first run, 0.1 s with a warm cache; large repos will be slower).
-- No compression, no per-file mtime cache, file names containing tab/newline are skipped, symlinks are not tracked.
+- No compression, no per-file mtime cache, file names containing tab/newline are skipped, symlinks are not tracked. On a case-insensitive disk (macOS default) a leftover empty directory keeps its current letter case.
 - `watch` re-snapshots the whole tree on any event; it cannot say which process changed a file, so it cannot attribute changes to a specific agent turn.
 - Windows untested.
 - The store sits inside the directory an agent can write to. Restore treats it as untrusted: manifest paths must stay inside the root (no `..`, absolute paths, `.git` or the store itself), objects are checked against their SHA-256 name, setuid/setgid bits are dropped, restore does not write through symlinks (checked, not race-free), and the store is mode 0700. An agent can still delete or replace the whole store; there is no integrity protection against that.
