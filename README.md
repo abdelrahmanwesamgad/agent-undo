@@ -6,6 +6,14 @@ Agents (Codex, Claude Code, Cursor, anything) delete untracked files, overwrite 
 
 Status: early MVP, v0.1. Tests run on macOS and Linux (see "Not done").
 
+## Install
+
+```bash
+cargo install --locked --git https://github.com/abdelrahmanwesamgad/agent-undo
+```
+
+Needs [Rust](https://rustup.rs). Runs on macOS and Linux.
+
 ## 20-second demo
 
 ```console
