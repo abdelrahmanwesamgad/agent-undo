@@ -104,22 +104,58 @@ fn gc_keeps_newest_and_drops_unused_objects() {
     assert_eq!(fs::read_to_string(d.path().join("f.txt")).unwrap(), "v2\n");
 }
 
+/// Start `watch` and return once it is listening.
+fn start_watch(dir: &std::path::Path) -> std::process::Child {
+    use std::io::BufRead;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-undo"))
+        .arg("watch").current_dir(dir).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(lines.any(|l| l.unwrap().starts_with("watching")));
+    std::thread::spawn(move || lines.for_each(drop)); // keep the pipe open
+    child
+}
+
+fn wait_for_snapshots(dir: &std::path::Path, n: usize, secs: u64) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(secs) {
+        if out(&au(dir, &["log"])).lines().count() >= n { return true; }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
+}
+
 #[test]
 fn watch_snapshots_on_change() {
     let d = tempdir().unwrap();
     fs::write(d.path().join("w.txt"), "0\n").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-undo"))
-        .arg("watch").current_dir(d.path()).stdout(std::process::Stdio::null()).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(1000));
+    let mut child = start_watch(d.path());
     fs::write(d.path().join("w.txt"), "1\n").unwrap();
     fs::write(d.path().join("created.txt"), "x\n").unwrap();
-    let t = Instant::now();
-    let mut ok = false;
-    while t.elapsed() < Duration::from_secs(10) {
-        if out(&au(d.path(), &["log"])).lines().count() >= 2 { ok = true; break; }
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    let ok = wait_for_snapshots(d.path(), 2, 20);
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(ok, "watch produced no second snapshot");
+}
+
+#[test]
+fn watch_snapshots_during_constant_writes() {
+    let d = tempdir().unwrap();
+    fs::write(d.path().join("w.txt"), "0\n").unwrap();
+    let mut child = start_watch(d.path());
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (s2, f) = (stop.clone(), d.path().join("busy.log"));
+    let writer = std::thread::spawn(move || {
+        let mut i = 0;
+        while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+            i += 1;
+            fs::write(&f, format!("{i}\n")).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let ok = wait_for_snapshots(d.path(), 2, 25);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(ok, "constant writes blocked every snapshot");
 }

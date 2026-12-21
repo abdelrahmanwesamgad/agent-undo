@@ -2,7 +2,7 @@ use agent_undo::{clean, find_root, fmt_time, Store, DEFAULT_MAX_SIZE, DIR};
 use notify::{RecursiveMode, Watcher};
 use std::process::{Command, ExitCode};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const HELP: &str = "agent-undo: snapshot/restore your working tree around AI coding agents
 
@@ -93,13 +93,15 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
             return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
         }
         "watch" => {
-            snap_msg(st, "watch start")?;
             let (tx, rx) = mpsc::channel();
             let mut w = notify::recommended_watcher(tx).map_err(|e| bad(&e.to_string()))?;
             w.watch(&st.root, RecursiveMode::Recursive).map_err(|e| bad(&e.to_string()))?;
+            // listen first, then snapshot: a change made in between is queued, not lost
+            snap_msg(st, "watch start")?;
             println!("watching {} (Ctrl-C to stop)", st.root.display());
             let relevant = |e: &notify::Result<notify::Event>| match e {
-                Ok(ev) => ev.paths.iter().any(|p| {
+                // access events include our own reads while taking a snapshot (Linux)
+                Ok(ev) => !ev.kind.is_access() && ev.paths.iter().any(|p| {
                     !p.components().any(|c| c.as_os_str() == DIR || c.as_os_str() == ".git")
                 }),
                 Err(_) => false,
@@ -108,8 +110,9 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
                 if !relevant(&ev) {
                     continue;
                 }
-                // debounce: wait until 500 ms pass with no further events
-                while rx.recv_timeout(Duration::from_millis(500)).is_ok() {}
+                // debounce: wait for 500 ms of quiet, but at most 10 s, so constant writes cannot block snapshots
+                let burst = Instant::now();
+                while burst.elapsed() < Duration::from_secs(10) && rx.recv_timeout(Duration::from_millis(500)).is_ok() {}
                 snap_msg(st, "watch")?;
             }
         }

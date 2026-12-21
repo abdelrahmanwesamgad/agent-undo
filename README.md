@@ -4,7 +4,7 @@ Snapshot and restore your working tree around AI coding agents. One static Rust 
 
 Agents (Codex, Claude Code, Cursor, anything) delete untracked files, overwrite uncommitted work, and edit files through `sed`/heredocs that built-in rewind features do not track. `agent-undo` watches the directory itself, so it does not matter which tool or which command changed a file.
 
-Status: early MVP, v0.1. Tests run on macOS and Linux (see "Not done").
+Status: early MVP, v0.1.1. Tests run on macOS and Linux (see "Not done").
 
 ## Install
 
@@ -38,7 +38,7 @@ my unsaved draft
 | Command | What it does |
 |---|---|
 | `agent-undo snap [label]` | snapshot now (no-op if nothing changed) |
-| `agent-undo watch` | run in a second terminal; snapshots 500 ms after each burst of file changes |
+| `agent-undo watch` | run in a second terminal; snapshots 500 ms after each burst of file changes; during nonstop writes, one about every 10 s |
 | `agent-undo run -- <cmd>` | snapshot, run the command, snapshot again; passes through the exit code |
 | `agent-undo log` | list snapshots with number of changed files |
 | `agent-undo diff <id>` | unified diff of snapshot `<id>` against the one before it |
