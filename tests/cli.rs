@@ -24,6 +24,31 @@ fn restore_takes_a_path_written_the_way_this_system_does() {
 }
 
 #[test]
+fn read_only_files_do_not_stop_a_restore() {
+    let d = tempdir().unwrap();
+    let read_only = |name: &str| {
+        let mut p = fs::metadata(d.path().join(name)).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(d.path().join(name), p).unwrap();
+    };
+    for f in ["a.txt", "z.txt"] {
+        fs::write(d.path().join(f), "one\n").unwrap();
+    }
+    assert!(au(d.path(), &["snap"]).status.success());
+    for f in ["a.txt", "new.txt", "z.txt"] {
+        fs::write(d.path().join(f), "two\n").unwrap();
+    }
+    read_only("a.txt");
+    read_only("new.txt");
+    let o = au(d.path(), &["restore", "1"]);
+    assert!(o.status.success(), "{o:?}");
+    for f in ["a.txt", "z.txt"] {
+        assert_eq!(fs::read_to_string(d.path().join(f)).unwrap(), "one\n");
+    }
+    assert!(!d.path().join("new.txt").exists());
+}
+
+#[test]
 fn untracked_file_survives_shell_deletion() {
     let d = tempdir().unwrap();
     fs::write(d.path().join("notes.txt"), "precious\n").unwrap(); // untracked, no git at all

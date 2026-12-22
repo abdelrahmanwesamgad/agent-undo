@@ -102,7 +102,7 @@ cargo test
 - No compression, no per-file mtime cache, file names containing a tab, newline or backslash, or that are not UTF-8, are skipped, symlinks are not tracked. On a case-insensitive disk (macOS default) a leftover empty directory keeps its current letter case.
 - `watch` re-snapshots the whole tree on any event; it cannot say which process changed a file, so it cannot attribute changes to a specific agent turn.
 - `restore` first backs up every file it is about to overwrite, even one that is now ignored, binary or too big, so a restore can be undone. A new file that is ignored is left alone.
-- Windows: the read-only flag of a file is not recorded. `agent-undo run -- npm test` needs `npm.cmd`, because npm is a script there.
+- Windows: the read-only flag of a file is not recorded, so a restored file is writable. `agent-undo run -- npm test` needs `npm.cmd`, because npm is a script there.
 - The store sits inside the directory an agent can write to. Restore treats it as untrusted: manifest paths must stay inside the root (no `..`, absolute paths, `.git` or the store itself, in any letter case; versions before 0.1.7 missed `.GIT` on macOS), objects are checked against their SHA-256 name, setuid/setgid bits are dropped, restore does not write through symlinks (checked, not race-free), and the store is mode 0700. An agent can still delete or replace the whole store; there is no integrity protection against that.
 - Restored directories get default permissions (directory modes are not recorded). Terminal escapes in labels and file names are replaced when printed; file content shown by `diff` is printed raw.
 - A snapshot taken mid-write by the agent can capture a half-written file; the next one fixes it.

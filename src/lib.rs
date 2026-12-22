@@ -50,6 +50,21 @@ fn set_mode(p: &Path, mode: u32) {
 #[cfg(not(unix))]
 fn set_mode(_: &Path, _: u32) {}
 
+/// Windows refuses to replace or delete a read-only file, which would stop a restore halfway.
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn writable(p: &Path) {
+    if let Ok(m) = fs::symlink_metadata(p) {
+        let mut perm = m.permissions();
+        if m.is_file() && perm.readonly() {
+            perm.set_readonly(false);
+            let _ = fs::set_permissions(p, perm);
+        }
+    }
+}
+#[cfg(not(windows))]
+fn writable(_: &Path) {}
+
 /// "YYYY-MM-DD HH:MM:SS" UTC.
 pub fn fmt_time(t: u64) -> String {
     let (days, s) = ((t / 86400) as i64, t % 86400);
@@ -391,6 +406,7 @@ impl Store {
             o.open(&tmp)?.write_all(data)?;
         }
         set_mode(&tmp, mode & 0o777);
+        writable(&target);
         fs::rename(&tmp, &target).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
         })
@@ -449,6 +465,7 @@ impl Store {
             if snap.entries.contains_key(&rel) || snap.skipped.contains(&rel) || !in_scope(&rel, scope) || was_ignored(&path) || !backed.contains_key(&rel) {
                 continue;
             }
+            writable(&path);
             fs::remove_file(&path)?;
             d += 1;
             let mut p = path.parent();
