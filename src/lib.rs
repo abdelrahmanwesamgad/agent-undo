@@ -132,6 +132,17 @@ impl Store {
         self.root.join(DIR)
     }
 
+    /// One writer at a time: two snapshots at once would take the same id, and gc would delete data a snapshot is about to name.
+    /// The lock goes away with the returned file, also when the process is killed.
+    fn lock(&self) -> io::Result<fs::File> {
+        fs::create_dir_all(self.dir().join("snaps"))?;
+        // copies of 0600 files (.env, keys) live here: keep the store owner-only
+        set_mode(&self.dir(), 0o700);
+        let f = fs::OpenOptions::new().write(true).create(true).truncate(false).open(self.dir().join("lock"))?;
+        f.lock()?;
+        Ok(f)
+    }
+
     /// Files that would be snapshotted: .gitignore/.ignore respected (git repo or not),
     /// symlinks skipped, `.git` and our own store skipped. Size/binary filtering happens when reading.
     fn scan(&self) -> Vec<(String, PathBuf)> {
@@ -152,12 +163,11 @@ impl Store {
             if !ft.is_file() {
                 continue;
             }
-            let rel = match e.path().strip_prefix(&self.root) {
-                Ok(r) => r.to_string_lossy().replace('\\', "/"),
-                Err(_) => continue,
-            };
-            // shortcut: names with control characters (tab, newline, CR, ESC) would break the manifest or the terminal; skipped.
-            if rel.chars().any(char::is_control) {
+            // a name that is not UTF-8 would come back under another name
+            let Some(rel) = e.path().strip_prefix(&self.root).ok().and_then(Path::to_str) else { continue };
+            let rel = if cfg!(windows) { rel.replace('\\', "/") } else { rel.to_string() };
+            // shortcut: names with control characters (tab, newline, CR, ESC) or, outside Windows, a backslash would break the manifest or the terminal; skipped.
+            if rel.contains(|c: char| c.is_control() || c == '\\') {
                 continue;
             }
             out.push((rel, e.into_path()));
@@ -229,31 +239,66 @@ impl Store {
 
     /// Snapshot the tree. Returns None when nothing changed since the latest snapshot.
     pub fn snapshot(&self, label: &str) -> io::Result<Option<Snap>> {
-        fs::create_dir_all(self.dir().join("snaps"))?;
-        // copies of 0600 files (.env, keys) live here: keep the store owner-only
-        set_mode(&self.dir(), 0o700);
+        let _lock = self.lock()?;
+        self.take(label, &[]).map(|(snap, _)| snap)
+    }
+
+    fn store(&self, data: &[u8]) -> io::Result<String> {
+        let hash: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+        let op = self.obj_path(&hash);
+        // a crash can leave an empty or cut-off object behind: do not build on it
+        if !fs::metadata(&op).is_ok_and(|m| m.len() == data.len() as u64) {
+            fs::create_dir_all(op.parent().unwrap())?;
+            let tmp = op.with_extension("tmp");
+            private_write(&tmp, data)?;
+            fs::rename(&tmp, &op)?;
+        }
+        Ok(hash)
+    }
+
+    /// The name on disk of the regular file at `rel`, if it is not reached through a symlink.
+    /// On a case-insensitive disk that can be `Readme` for `README`.
+    fn real_file(&self, rel: &str) -> Option<String> {
+        let (mut dir, mut name) = (self.root.clone(), String::new());
+        for c in rel.split('/') {
+            if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) || fs::symlink_metadata(dir.join(c)).is_err() {
+                return None;
+            }
+            let names: Vec<String> = fs::read_dir(&dir).ok()?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+            let real = names.iter().find(|n| *n == c).or_else(|| names.iter().find(|n| n.to_lowercase() == c.to_lowercase())).map_or(c, |n| n);
+            dir.push(real);
+            name = if name.is_empty() { real.into() } else { format!("{name}/{real}") };
+        }
+        fs::symlink_metadata(&dir).is_ok_and(|m| m.is_file()).then_some(name)
+    }
+
+    /// Snapshot under the lock. `also` is backed up even if ignored, binary or too big. Returns what is backed up now, new snapshot or not.
+    fn take(&self, label: &str, also: &[&String]) -> io::Result<(Option<Snap>, Entries)> {
         let (mut entries, mut skipped) = (Entries::new(), BTreeSet::new());
         for (rel, path) in self.scan() {
             let Some((data, mode)) = self.readable(&path) else {
                 skipped.insert(rel);
                 continue;
             };
-            let hash: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
-            let op = self.obj_path(&hash);
-            if !op.exists() {
-                fs::create_dir_all(op.parent().unwrap())?;
-                let tmp = op.with_extension("tmp");
-                private_write(&tmp, &data)?;
-                fs::rename(&tmp, &op)?;
+            entries.insert(rel, (mode, self.store(&data)?));
+        }
+        for &rel in also {
+            if entries.contains_key(rel) {
+                continue;
             }
-            entries.insert(rel, (mode, hash));
+            let Some(rel) = self.real_file(rel).filter(|r| !entries.contains_key(r)) else { continue };
+            let p = self.root.join(&rel);
+            let err = |e: io::Error| io::Error::new(e.kind(), format!("nothing restored: cannot back up {} first: {e}", clean(&rel)));
+            let (data, mode) = (fs::read(&p).map_err(err)?, mode_of(&fs::metadata(&p).map_err(err)?));
+            skipped.remove(&rel);
+            entries.insert(rel, (mode, self.store(&data)?));
         }
         let snaps = self.list()?;
         if let Some(l) = snaps.last().filter(|l| l.entries == entries) {
             if !skipped.is_subset(&l.skipped) {
                 self.write_skipped(l.id, &skipped | &l.skipped)?;
             }
-            return Ok(None);
+            return Ok((None, entries));
         }
         let snap = Snap {
             id: match snaps.last() {
@@ -262,7 +307,7 @@ impl Store {
             },
             time: now(),
             label: label.replace('\n', " "),
-            entries,
+            entries: entries.clone(),
             skipped,
         };
         // before the snapshot itself: a snapshot without its list would let restore delete those files
@@ -275,7 +320,7 @@ impl Store {
         let tmp = f.with_extension("tmp");
         private_write(&tmp, text.as_bytes())?;
         fs::rename(&tmp, &f)?;
-        Ok(Some(snap))
+        Ok((Some(snap), entries))
     }
 
     fn snap_path(&self, id: u32) -> PathBuf {
@@ -347,17 +392,19 @@ impl Store {
     /// Restore the tree (or just `scope`) to snapshot `id`. Takes a safety snapshot first,
     /// so a restore can itself be undone. Returns (written, deleted).
     pub fn restore(&self, id: u32, scope: Option<&str>) -> io::Result<(usize, usize)> {
+        let _lock = self.lock()?;
         let snap = self.get(id)?;
         if scope.is_some() && !snap.entries.keys().any(|p| in_scope(p, scope)) && !self.scan().iter().any(|(p, _)| in_scope(p, scope)) {
             let msg = format!("nothing at {} in snapshot {id} or on disk (paths start at {})", clean(scope.unwrap_or(".")), self.root.display());
             return Err(io::Error::new(io::ErrorKind::NotFound, msg));
         }
-        self.snapshot(&format!("pre-restore {id}"))?;
         let wanted: Vec<_> = snap.entries.iter().filter(|(p, _)| in_scope(p, scope)).collect();
         // a missing or modified object must stop the restore before anything is touched
         for (_, (_, hash)) in &wanted {
             self.read_obj(hash)?;
         }
+        // everything written over below is in here, whatever its size, type or ignore rules
+        let backed = self.take(&format!("pre-restore {id}"), &wanted.iter().map(|(p, _)| *p).collect::<Vec<_>>())?.1;
         let put = |rel: &str, mode: u32, hash: &str| -> io::Result<usize> {
             let target = self.root.join(rel);
             let data = self.read_obj(hash)?;
@@ -390,9 +437,9 @@ impl Store {
         }
         // 2. Delete before writing: a new file may sit where a directory belongs (or the reverse), and on a
         //    case-insensitive disk `README` left for later would be the just restored `Readme`.
-        //    Delete only files we would have tracked (small, text, not ignored); never touch the rest.
+        //    Delete only files the snapshot above holds: step 1 can bring files into view that were ignored until now.
         for (rel, path) in self.scan() {
-            if snap.entries.contains_key(&rel) || snap.skipped.contains(&rel) || !in_scope(&rel, scope) || was_ignored(&path) || self.readable(&path).is_none() {
+            if snap.entries.contains_key(&rel) || snap.skipped.contains(&rel) || !in_scope(&rel, scope) || was_ignored(&path) || !backed.contains_key(&rel) {
                 continue;
             }
             fs::remove_file(&path)?;
@@ -415,6 +462,7 @@ impl Store {
     /// Keep the newest `keep` snapshots, drop the rest and any unreferenced objects.
     /// Returns (snapshots removed, objects removed).
     pub fn gc(&self, keep: usize) -> io::Result<(usize, usize)> {
+        let _lock = self.lock()?;
         let snaps = self.list()?;
         let cut = snaps.len().saturating_sub(keep);
         for s in &snaps[..cut] {

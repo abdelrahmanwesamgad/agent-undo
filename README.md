@@ -85,8 +85,9 @@ cargo test
 
 - Only text files up to the size limit are protected; large and binary files are not. `snap`, `run` and `watch` name the files they left out (up to 5), including a gitignored top-level `.env`; other ignored files are not mentioned.
 - Every snapshot re-reads and re-hashes the whole tree (5000 small files: about 0.7 s first run, 0.1 s with a warm cache; large repos will be slower).
-- No compression, no per-file mtime cache, file names containing tab/newline are skipped, symlinks are not tracked. On a case-insensitive disk (macOS default) a leftover empty directory keeps its current letter case.
+- No compression, no per-file mtime cache, file names containing a tab, newline or backslash, or that are not UTF-8, are skipped, symlinks are not tracked. On a case-insensitive disk (macOS default) a leftover empty directory keeps its current letter case.
 - `watch` re-snapshots the whole tree on any event; it cannot say which process changed a file, so it cannot attribute changes to a specific agent turn.
+- `restore` first backs up every file it is about to overwrite, even one that is now ignored, binary or too big, so a restore can be undone. A new file that is ignored is left alone.
 - Windows untested.
 - The store sits inside the directory an agent can write to. Restore treats it as untrusted: manifest paths must stay inside the root (no `..`, absolute paths, `.git` or the store itself), objects are checked against their SHA-256 name, setuid/setgid bits are dropped, restore does not write through symlinks (checked, not race-free), and the store is mode 0700. An agent can still delete or replace the whole store; there is no integrity protection against that.
 - Restored directories get default permissions (directory modes are not recorded). Terminal escapes in labels and file names are replaced when printed; file content shown by `diff` is printed raw.
