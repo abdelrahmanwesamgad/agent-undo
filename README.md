@@ -22,6 +22,12 @@ curl -fsSL --remote-name-all https://github.com/abdelrahmanwesamgad/agent-undo/r
 shasum -a 256 -c agent-undo-$t.tar.gz.sha256 && tar -xzf agent-undo-$t.tar.gz && ./agent-undo --version
 ```
 
+Then put it on your PATH, so `agent-undo watch` works from any folder:
+
+```bash
+sudo mkdir -p /usr/local/bin && sudo mv agent-undo /usr/local/bin/
+```
+
 Windows (PowerShell):
 
 ```powershell
@@ -29,6 +35,8 @@ $f = "agent-undo-x86_64-pc-windows-gnu.tar.gz"
 curl.exe -fsSLO "https://github.com/abdelrahmanwesamgad/agent-undo/releases/latest/download/$f" -O "https://github.com/abdelrahmanwesamgad/agent-undo/releases/latest/download/$f.sha256"
 if ((Get-FileHash $f).Hash -eq (Get-Content "$f.sha256").Split(" ")[0]) { tar -xzf $f; .\agent-undo.exe --version } else { "checksum does not match" }
 ```
+
+Run it from that folder as `.\agent-undo.exe`, or move it to a folder on your PATH.
 
 With [Rust](https://rustup.rs), on any of them:
 
@@ -86,7 +94,7 @@ Simplest: run `agent-undo watch` next to the agent. After a bad turn: `agent-und
 }
 ```
 
-Claude Code has to find `agent-undo`: `cargo install` puts it on your PATH; for the download on macOS and Linux, run `sudo mkdir -p /usr/local/bin && sudo mv agent-undo /usr/local/bin/`, or use its full path in the hook. To check, send Claude any message, then run `agent-undo log` in the project: it lists a `before prompt` snapshot. If a snapshot ever fails, Claude Code shows you a warning.
+Claude Code has to find `agent-undo`: put it on your PATH ([above](#install)), or use its full path in the hook. To check, send Claude any message, then run `agent-undo log` in the project: it lists a `before prompt` snapshot. If a snapshot ever fails, Claude Code shows you a warning.
 
 If a turn goes wrong, `agent-undo log` and `agent-undo restore <id>`. Checked in a live session with Claude Code 2.1.353: the agent overwrote one untracked file and added another, and `restore` brought the folder back. The rest of the output is hidden because Claude Code would add it to the conversation, so run `agent-undo snap` by hand once to see which files are not backed up. Old snapshots stay until you run `agent-undo gc`. Codex and other agents with a "before each prompt" hook should work the same way, but only Claude Code was tried.
 
