@@ -102,7 +102,22 @@ Simplest: run `agent-undo watch` next to the agent. After a bad turn: `agent-und
 
 Claude Code has to find `agent-undo`: put it on your PATH ([above](#install)), or use its full path in the hook. To check, send Claude any message, then run `agent-undo log` in the project: it lists a `before prompt` snapshot. If a snapshot ever fails, Claude Code shows you a warning.
 
-If a turn goes wrong, `agent-undo log` and `agent-undo restore <id>`. Checked in a live session with Claude Code 2.1.353: the agent overwrote one untracked file and added another, and `restore` brought the folder back. The rest of the output is hidden because Claude Code would add it to the conversation, so run `agent-undo snap` by hand once to see which files are not backed up. Old snapshots stay until you run `agent-undo gc`. Codex and other agents with a "before each prompt" hook should work the same way, but only Claude Code was tried.
+If a turn goes wrong, `agent-undo log` and `agent-undo restore <id>`. Checked in a live session with Claude Code 2.1.353: the agent overwrote one untracked file and added another, and `restore` brought the folder back. The rest of the output is hidden because Claude Code would add it to the conversation, so run `agent-undo snap` by hand once to see which files are not backed up. Old snapshots stay until you run `agent-undo gc`.
+
+**Codex, automatic:** put this in the project's `.codex/hooks.json`:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command",
+      "command": "cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && agent-undo snap before prompt >/dev/null 2>&1 || echo '{\"systemMessage\": \"agent-undo could not take a snapshot, so this turn is not backed up\"}'" }] }]
+  }
+}
+```
+
+Start Codex in the project, trust the project, then trust the hook when Codex asks (or type `/hooks`). **Codex skips a hook you have not trusted, and then no snapshot is taken**, so check once: send any message, then run `agent-undo log`. The snapshot covers the whole Git repo, or the folder you started Codex in if there is none. `codex exec` does not print the warning text when a snapshot fails.
+
+Checked in a live run with Codex 0.179.0-alpha.5.1: the agent overwrote one file and added another, and `restore` brought the folder back.
 
 ## Build
 
