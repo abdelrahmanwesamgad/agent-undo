@@ -1,0 +1,15 @@
+--- !tapi-tbd
+# Names of the CoreServices functions agent-undo calls, so the macOS build can be linked on Linux.
+tbd-version:     4
+targets:         [ x86_64-macos, arm64-macos ]
+install-name:    '/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices'
+compatibility-version: 1
+exports:
+  - targets:         [ x86_64-macos, arm64-macos ]
+    symbols:         [ _FSEventStreamCreate,
+                       _FSEventStreamInvalidate,
+                       _FSEventStreamRelease,
+                       _FSEventStreamScheduleWithRunLoop,
+                       _FSEventStreamStart,
+                       _FSEventStreamStop ]
+...
