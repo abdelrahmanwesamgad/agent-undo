@@ -75,18 +75,20 @@ Snapshots are stored in `./.agent-undo/` (content-addressed, SHA-256, uncompress
 
 Simplest: run `agent-undo watch` next to the agent. After a bad turn: `agent-undo log`, pick the snapshot from before it, `agent-undo restore <id>`.
 
-**Claude Code, automatic:** take a snapshot before every message you send. Put this in the project's `.claude/settings.json` (per project, not in your home folder's settings: there it would also snapshot any folder you start Claude Code in), with the full path if `agent-undo` is not on your PATH:
+**Claude Code, automatic:** take a snapshot before every message you send. Put this in the project's `.claude/settings.json` (per project, not in your home folder's settings: there it would also snapshot any folder you start Claude Code in):
 
 ```json
 {
   "hooks": {
     "UserPromptSubmit": [{ "hooks": [{ "type": "command",
-      "command": "cd \"$CLAUDE_PROJECT_DIR\" && agent-undo snap before prompt >/dev/null 2>&1 || true" }] }]
+      "command": "cd \"$CLAUDE_PROJECT_DIR\" && agent-undo snap before prompt >/dev/null 2>&1 || echo '{\"systemMessage\": \"agent-undo could not take a snapshot, so this turn is not backed up\"}'" }] }]
   }
 }
 ```
 
-If a turn goes wrong, `agent-undo log` and `agent-undo restore <id>`. Checked in a live session with Claude Code 2.1.353: the agent overwrote one untracked file and added another, and `restore` brought the folder back. Output is hidden because Claude Code would add it to the conversation, so run `agent-undo snap` by hand once to see which files are not backed up. Old snapshots stay until you run `agent-undo gc`. Codex and other agents with a "before each prompt" hook should work the same way, but only Claude Code was tried.
+Claude Code has to find `agent-undo`: `cargo install` puts it on your PATH; for the download on macOS and Linux, run `sudo mkdir -p /usr/local/bin && sudo mv agent-undo /usr/local/bin/`, or use its full path in the hook. To check, send Claude any message, then run `agent-undo log` in the project: it lists a `before prompt` snapshot. If a snapshot ever fails, Claude Code shows you a warning.
+
+If a turn goes wrong, `agent-undo log` and `agent-undo restore <id>`. Checked in a live session with Claude Code 2.1.353: the agent overwrote one untracked file and added another, and `restore` brought the folder back. The rest of the output is hidden because Claude Code would add it to the conversation, so run `agent-undo snap` by hand once to see which files are not backed up. Old snapshots stay until you run `agent-undo gc`. Codex and other agents with a "before each prompt" hook should work the same way, but only Claude Code was tried.
 
 ## Build
 
