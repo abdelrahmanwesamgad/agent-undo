@@ -79,9 +79,19 @@ fn valid_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// `.git` or our own store, under any name the disk may accept for it: `.GIT` on macOS and Windows,
+/// `.git.` and the short name `GIT~1` on Windows.
+fn reserved(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    if cfg!(windows) && (n.starts_with("git~") || n.starts_with("agent-~")) {
+        return true;
+    }
+    matches!(if cfg!(windows) { n.trim_end_matches(['.', ' ']) } else { &n }, ".git" | DIR)
+}
+
 /// A manifest path must be relative, inside the root, and never point into `.git` or our own store.
 fn safe_rel(rel: &str) -> bool {
-    !rel.is_empty() && rel.split('/').all(|c| !matches!(c, "" | "." | ".." | ".git" | DIR) && !c.contains('\\'))
+    !rel.is_empty() && rel.split('/').all(|c| !matches!(c, "" | "." | "..") && !reserved(c) && !c.contains('\\') && !(cfg!(windows) && c.contains(':')))
 }
 
 fn private_write(p: &Path, data: &[u8]) -> io::Result<()> {
@@ -150,10 +160,7 @@ impl Store {
         let walk = WalkBuilder::new(&self.root)
             .hidden(false)
             .require_git(false)
-            .filter_entry(|e| {
-                let n = e.file_name();
-                n != ".git" && n != DIR
-            })
+            .filter_entry(|e| !e.file_name().to_str().is_some_and(reserved))
             .build();
         for e in walk.flatten() {
             let ft = match e.file_type() {
@@ -563,6 +570,19 @@ mod tests {
         assert!(!in_scope("srcx/a.rs", Some("src")));
         assert!(in_scope("a.rs", Some("a.rs")));
         assert!(in_scope("x", None));
+    }
+
+    #[test]
+    fn no_other_spelling_of_git_or_the_store() {
+        for p in [".git/x", ".GIT/hooks/pre-commit", "a/.Git/x", ".Agent-Undo/x", "../x", "/x", "a\\..\\x"] {
+            assert!(!safe_rel(p), "{p}");
+        }
+        for p in ["C:/x", "a:b", ".git./x", ".git /x", "GIT~1/x", "AGENT-~1/x"] {
+            assert_eq!(safe_rel(p), !cfg!(windows), "{p}");
+        }
+        for p in [".gitignore", ".github/x", "git/x", "a.git/x"] {
+            assert!(safe_rel(p), "{p}");
+        }
     }
 
     #[test]

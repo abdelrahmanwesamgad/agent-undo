@@ -60,8 +60,10 @@ fn planted_manifest_cannot_write_into_git_or_store() {
     fs::create_dir_all(proj.join(".git/hooks")).unwrap();
     let evil = b"#!/bin/sh\necho pwned\n";
     let h = sha(evil);
-    plant(&proj, 2, "x", &[("755", &h, ".git/hooks/pre-commit")], &[(&h, evil)]);
-    let _ = au(&proj, &["restore", "2"]);
+    for (id, name) in [(2, ".git/hooks/pre-commit"), (3, ".GIT/hooks/pre-commit")] {
+        plant(&proj, id, "x", &[("755", &h, name)], &[(&h, evil)]);
+        let _ = au(&proj, &["restore", &id.to_string()]);
+    }
     assert!(!proj.join(".git/hooks/pre-commit").exists(), "restore planted a git hook");
 }
 

@@ -1,25 +1,39 @@
 # agent-undo
 
-Snapshot and restore your working tree around AI coding agents. One static Rust binary, no git required.
+**Your AI agent deleted your work? Get it back.** `agent-undo` keeps snapshots of your project folder, so one command brings back files an agent deleted or overwrote, even ones you never committed.
 
-Agents (Codex, Claude Code, Cursor, anything) delete untracked files, overwrite uncommitted work, and edit files through `sed`/heredocs that built-in rewind features do not track. `agent-undo` watches the directory itself, so it does not matter which tool or which command changed a file.
+```console
+$ agent-undo watch            # leave this running while the agent works
+$ agent-undo log              # find the snapshot from before it went wrong
+$ agent-undo restore 1        # everything is back
+```
 
-Status: early MVP, v0.1.4. Tests run on macOS and Linux (see "Not done").
+It watches the folder itself, so it does not matter which agent (Codex, Claude Code, Cursor) or which command changed the file. Every restore can be undone too. No git needed, nothing leaves your machine. One Rust binary for macOS, Linux and Windows.
+
+It protects text files up to 1 MB and names the ones it leaves out ([limits](#not-done--limits)).
 
 ## Install
 
-```bash
-cargo install --locked --git https://github.com/abdelrahmanwesamgad/agent-undo
-```
-
-Needs [Rust](https://rustup.rs). Runs on macOS and Linux.
-
-Without Rust, download the release binary (macOS, or Linux on x86_64) and check it against its published checksum:
+macOS, or Linux on x86_64 (checks the download against its published checksum):
 
 ```bash
 t=$(uname -m | sed s/arm64/aarch64/)-$([ "$(uname)" = Darwin ] && echo apple-darwin || echo unknown-linux-musl)
 curl -fsSL --remote-name-all https://github.com/abdelrahmanwesamgad/agent-undo/releases/latest/download/agent-undo-$t.tar.gz{,.sha256}
-shasum -a 256 -c agent-undo-$t.tar.gz.sha256 && tar -xzf agent-undo-$t.tar.gz && ./agent-undo --help
+shasum -a 256 -c agent-undo-$t.tar.gz.sha256 && tar -xzf agent-undo-$t.tar.gz && ./agent-undo --version
+```
+
+Windows (PowerShell):
+
+```powershell
+$f = "agent-undo-x86_64-pc-windows-gnu.tar.gz"
+curl.exe -fsSLO "https://github.com/abdelrahmanwesamgad/agent-undo/releases/latest/download/$f" -O "https://github.com/abdelrahmanwesamgad/agent-undo/releases/latest/download/$f.sha256"
+if ((Get-FileHash $f).Hash -eq (Get-Content "$f.sha256").Split(" ")[0]) { tar -xzf $f; .\agent-undo.exe --version } else { "checksum does not match" }
+```
+
+With [Rust](https://rustup.rs), on any of them:
+
+```bash
+cargo install --locked --git https://github.com/abdelrahmanwesamgad/agent-undo
 ```
 
 ## 20-second demo
@@ -88,8 +102,8 @@ cargo test
 - No compression, no per-file mtime cache, file names containing a tab, newline or backslash, or that are not UTF-8, are skipped, symlinks are not tracked. On a case-insensitive disk (macOS default) a leftover empty directory keeps its current letter case.
 - `watch` re-snapshots the whole tree on any event; it cannot say which process changed a file, so it cannot attribute changes to a specific agent turn.
 - `restore` first backs up every file it is about to overwrite, even one that is now ignored, binary or too big, so a restore can be undone. A new file that is ignored is left alone.
-- Windows untested.
-- The store sits inside the directory an agent can write to. Restore treats it as untrusted: manifest paths must stay inside the root (no `..`, absolute paths, `.git` or the store itself), objects are checked against their SHA-256 name, setuid/setgid bits are dropped, restore does not write through symlinks (checked, not race-free), and the store is mode 0700. An agent can still delete or replace the whole store; there is no integrity protection against that.
+- Windows: the read-only flag of a file is not recorded. `agent-undo run -- npm test` needs `npm.cmd`, because npm is a script there.
+- The store sits inside the directory an agent can write to. Restore treats it as untrusted: manifest paths must stay inside the root (no `..`, absolute paths, `.git` or the store itself, in any letter case; versions before 0.1.7 missed `.GIT` on macOS), objects are checked against their SHA-256 name, setuid/setgid bits are dropped, restore does not write through symlinks (checked, not race-free), and the store is mode 0700. An agent can still delete or replace the whole store; there is no integrity protection against that.
 - Restored directories get default permissions (directory modes are not recorded). Terminal escapes in labels and file names are replaced when printed; file content shown by `diff` is printed raw.
 - A snapshot taken mid-write by the agent can capture a half-written file; the next one fixes it.
 

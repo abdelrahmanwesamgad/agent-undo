@@ -15,7 +15,7 @@ fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
             if e.path().is_dir() {
                 go(&e.path(), root, out);
             } else {
-                out.insert(e.path().strip_prefix(root).unwrap().to_string_lossy().into_owned(), fs::read(e.path()).unwrap());
+                out.insert(e.path().strip_prefix(root).unwrap().to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"), fs::read(e.path()).unwrap());
             }
         }
     }

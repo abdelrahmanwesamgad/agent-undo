@@ -12,6 +12,18 @@ fn out(o: &Output) -> String {
 }
 
 #[test]
+fn restore_takes_a_path_written_the_way_this_system_does() {
+    let d = tempdir().unwrap();
+    fs::create_dir(d.path().join("src")).unwrap();
+    fs::write(d.path().join("src/a.txt"), "one\n").unwrap();
+    assert!(au(d.path(), &["snap"]).status.success());
+    fs::write(d.path().join("src/a.txt"), "two\n").unwrap();
+    let p = Path::new("src").join("a.txt");
+    assert!(au(d.path(), &["restore", "1", p.to_str().unwrap()]).status.success());
+    assert_eq!(fs::read_to_string(d.path().join("src/a.txt")).unwrap(), "one\n");
+}
+
+#[test]
 fn untracked_file_survives_shell_deletion() {
     let d = tempdir().unwrap();
     fs::write(d.path().join("notes.txt"), "precious\n").unwrap(); // untracked, no git at all

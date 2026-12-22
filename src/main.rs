@@ -181,7 +181,8 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
             let scope = pos.get(1).map(|p| {
                 let p = std::path::Path::new(p);
                 let rel: std::path::PathBuf = p.strip_prefix(&st.root).unwrap_or(p).components().filter(|c| *c != std::path::Component::CurDir).collect();
-                rel.to_string_lossy().into_owned()
+                let rel = rel.to_string_lossy();
+                if cfg!(windows) { rel.replace('\\', "/") } else { rel.into_owned() }
             });
             // `restore 1 .` means everything
             let scope = scope.as_deref().filter(|s| !s.is_empty());
