@@ -79,9 +79,11 @@ my unsaved draft
 | `agent-undo log` | list snapshots with number of changed files |
 | `agent-undo diff [id]` | unified diff of snapshot `id` (default: the latest) against the one before it |
 | `agent-undo restore <id> [path]` | restore everything (or one path) as of `<id>`; files created since are removed |
-| `agent-undo gc [--keep N]` | keep the newest N snapshots (default 50), delete unreferenced data |
+| `agent-undo gc [--keep N]` | keep the newest N snapshots (default 50, at least 1), delete unreferenced data |
 
 `--max-size <bytes>` (default 1 MB) skips big files. Binary files (NUL byte in first 8 KB) are skipped. `.gitignore` / `.ignore` are respected even outside a git repo. A snapshot remembers which files it skipped, and `restore` never deletes them, even if they have become small text files since; it names them instead. (Versions before 0.1.5 could delete such a file.) Every `restore` first takes a safety snapshot, so a restore can be undone.
+
+A `restore` path can be written from the folder you are in or from the project root; if both exist, it asks for `./path`. `snap`, `run` and `watch` refuse your home folder, anything above it, and the inside of `.git`.
 
 Snapshots are stored in `./.agent-undo/` (content-addressed, SHA-256, uncompressed). Add it to `.gitignore`.
 

@@ -1,5 +1,6 @@
 use agent_undo::{clean, find_root, fmt_time, Store, DEFAULT_MAX_SIZE, DIR};
 use notify::{RecursiveMode, Watcher};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -66,6 +67,16 @@ fn main() -> ExitCode {
         println!("{HELP}");
         return ExitCode::from(2);
     };
+    if cmd == "help" {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    if !["snap", "watch", "run", "log", "diff", "restore", "gc"].contains(&cmd.as_str()) {
+        return die(format!("unknown command {}; try --help", clean(&cmd)));
+    }
+    if cmd == "run" && tail.is_empty() && pos.len() > 1 {
+        return die(format!("put -- before the command: agent-undo run -- {}", clean(&pos[1..].join(" "))));
+    }
     let max_args = match cmd.as_str() {
         "snap" => usize::MAX, // the label
         "restore" => 2,
@@ -77,13 +88,18 @@ fn main() -> ExitCode {
     }
     let cwd = std::env::current_dir().expect("cwd");
     let creates = matches!(cmd.as_str(), "snap" | "watch" | "run");
-    let root = match find_root(&cwd) {
+    // Never snapshot (by way of) the home folder or anything above it: that is every file you have.
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).and_then(|h| std::fs::canonicalize(h).ok());
+    let too_wide = |p: &Path| p.parent().is_none() || home.as_ref().is_some_and(|h| h.starts_with(p));
+    let root = match find_root(&cwd).filter(|r| !(creates && too_wide(r))) {
         Some(r) => r,
+        None if creates && too_wide(&cwd) => return die(format!("{} is too big to snapshot (your home folder or above); cd into the project first", cwd.display())),
+        None if creates && cwd.components().any(|c| c.as_os_str() == ".git") => return die("this is inside .git; cd into the project first"),
         None if creates => cwd.clone(),
         None => return die("no .agent-undo here; run `agent-undo snap` first"),
     };
     let st = Store::new(root, max_size);
-    match run(&st, &cmd, &pos[1..], &tail, keep) {
+    match run(&st, &cwd, &cmd, &pos[1..], &tail, keep) {
         Ok(code) => code,
         Err(e) => die(e),
     }
@@ -91,7 +107,12 @@ fn main() -> ExitCode {
 
 fn snap_msg(st: &Store, label: &str) -> std::io::Result<()> {
     match st.snapshot(label)? {
-        Some(s) => println!("snapshot {} ({} files) {}", s.id, s.entries.len(), clean(&s.label)),
+        Some(s) => {
+            println!("snapshot {} ({} files) {}", s.id, s.entries.len(), clean(&s.label));
+            if s.entries.is_empty() {
+                eprintln!("agent-undo: WARNING: this snapshot holds no files. If the folder is not empty, check .gitignore / .ignore here and in the folders above.");
+            }
+        }
         None => println!("no changes"),
     }
     Ok(())
@@ -107,7 +128,42 @@ fn warn_unprotected(st: &Store) {
     }
 }
 
-fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> std::io::Result<ExitCode> {
+/// `restore` paths: as typed from where you are, or from the project root (as `diff` shows them).
+fn scope_of(st: &Store, cwd: &Path, id: u32, arg: &str) -> std::io::Result<String> {
+    let snap = st.get(id)?;
+    let relative = |p: PathBuf| {
+        let mut n = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => drop(n.pop()),
+                c => n.push(c),
+            }
+        }
+        let rel = n.strip_prefix(&st.root).unwrap_or(&n).to_string_lossy().into_owned();
+        if cfg!(windows) { rel.replace('\\', "/") } else { rel }
+    };
+    let p = Path::new(arg);
+    let here = relative(cwd.join(p));
+    // `.`, `./a`, `../a` and absolute paths say where they start
+    if p.is_absolute() || matches!(p.components().next(), Some(Component::CurDir | Component::ParentDir)) {
+        return Ok(here);
+    }
+    let top = relative(st.root.join(p));
+    let known = |r: &str| {
+        st.root.join(r).symlink_metadata().is_ok() || snap.entries.keys().any(|k| k == r || k.strip_prefix(r).is_some_and(|rest| rest.starts_with('/')))
+    };
+    match (here != top && known(&here), here != top && known(&top)) {
+        (true, true) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} could be {} or {}; write ./{} for the one in this folder, or give the full path", clean(arg), clean(&here), clean(&top), clean(arg)),
+        )),
+        (true, false) => Ok(here),
+        _ => Ok(top),
+    }
+}
+
+fn run(st: &Store, cwd: &Path, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> std::io::Result<ExitCode> {
     let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
     match cmd {
         "snap" => snap_msg(st, &pos.join(" ").trim().to_string().pipe(|l| if l.is_empty() { "manual".into() } else { l })).map(|()| warn_unprotected(st))?,
@@ -118,9 +174,22 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
             let line = tail.join(" ");
             snap_msg(st, &format!("before: {line}"))?;
             warn_unprotected(st);
-            let status = Command::new(&tail[0]).args(&tail[1..]).status()?;
-            snap_msg(st, &format!("after: {line}"))?;
-            return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
+            // exit codes as a shell gives them: 127 not found, 126 cannot run, 128+n killed by signal n
+            let status = Command::new(&tail[0]).args(&tail[1..]).status();
+            if let Err(e) = &status {
+                eprintln!("agent-undo: cannot run {}: {e}", clean(&tail[0]));
+                return Ok(ExitCode::from(if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 }));
+            }
+            let status = status?;
+            // the command's own exit code matters more than a failed second snapshot
+            if let Err(e) = snap_msg(st, &format!("after: {line}")) {
+                eprintln!("agent-undo: WARNING: no snapshot after the command: {e}");
+            }
+            #[cfg(unix)]
+            let signal = std::os::unix::process::ExitStatusExt::signal(&status).map(|n| 128 + n);
+            #[cfg(not(unix))]
+            let signal = None;
+            return Ok(ExitCode::from(status.code().or(signal).unwrap_or(1) as u8));
         }
         "watch" => {
             let (tx, rx) = mpsc::channel();
@@ -144,7 +213,10 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
                 // debounce: wait for 500 ms of quiet, but at most 10 s, so constant writes cannot block snapshots
                 let burst = Instant::now();
                 while burst.elapsed() < Duration::from_secs(10) && rx.recv_timeout(Duration::from_millis(500)).is_ok() {}
-                snap_msg(st, "watch")?;
+                // one bad moment (disk full, a permission) must not end the watching
+                if let Err(e) = snap_msg(st, "watch") {
+                    eprintln!("agent-undo: WARNING: snapshot failed, still watching: {e}");
+                }
             }
         }
         "log" => {
@@ -154,6 +226,9 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
                 let n = Store::changes(prev, s).len();
                 println!("{:>4}  {}  {:>3} changed  {}", s.id, fmt_time(s.time), n, clean(&s.label));
                 prev = Some(s);
+            }
+            for id in st.damaged() {
+                println!("{id:>4}  damaged, cannot be restored");
             }
             if snaps.is_empty() {
                 println!("no snapshots");
@@ -165,7 +240,7 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
                 Some(s) => s.parse().map_err(|_| bad("usage: diff [id]"))?,
                 None => snaps.last().ok_or_else(|| bad("no snapshots yet"))?.id,
             };
-            let new = snaps.iter().find(|s| s.id == id).ok_or_else(|| bad("no such snapshot"))?;
+            let new = snaps.iter().find(|s| s.id == id).ok_or_else(|| bad("no such snapshot; see `agent-undo log`"))?;
             let old = snaps.iter().rev().find(|s| s.id < id);
             for (k, p) in Store::changes(old, new) {
                 println!("{k} {}", clean(&p));
@@ -183,17 +258,11 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
             if pos.get(1).is_some_and(|p| p.is_empty()) {
                 return Err(bad("the path is empty; leave it out to restore everything")); // e.g. an unset shell variable
             }
-            // accept `./a` and absolute paths; otherwise paths are relative to the root, as `diff` shows them
-            let scope = pos.get(1).map(|p| {
-                let p = std::path::Path::new(p);
-                let rel: std::path::PathBuf = p.strip_prefix(&st.root).unwrap_or(p).components().filter(|c| *c != std::path::Component::CurDir).collect();
-                let rel = rel.to_string_lossy();
-                if cfg!(windows) { rel.replace('\\', "/") } else { rel.into_owned() }
-            });
-            // `restore 1 .` means everything
+            let scope = pos.get(1).map(|p| scope_of(st, cwd, id, p)).transpose()?;
+            // `restore 1 .` at the root means everything
             let scope = scope.as_deref().filter(|s| !s.is_empty());
-            let (w, d) = st.restore(id, scope)?;
-            println!("restored snapshot {id}: {w} written, {d} deleted (undo with the 'pre-restore' snapshot)");
+            let (w, d, before) = st.restore(id, scope)?;
+            println!("restored snapshot {id}: {w} written, {d} deleted (undo with `agent-undo restore {before}`)");
             let kept = st.kept(&st.get(id)?, scope);
             if !kept.is_empty() {
                 let shown: Vec<String> = kept.iter().take(5).map(|p| clean(p)).collect();
@@ -202,10 +271,13 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
             }
         }
         "gc" => {
+            if keep == 0 {
+                return Err(bad("--keep 0 would delete every snapshot; to really do that, delete the .agent-undo folder"));
+            }
             let (s, o) = st.gc(keep)?;
             println!("removed {s} snapshots, {o} objects");
         }
-        _ => return Err(bad(&format!("unknown command {cmd}; try --help"))),
+        _ => unreachable!("checked in main"),
     }
     Ok(ExitCode::SUCCESS)
 }

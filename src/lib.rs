@@ -146,6 +146,19 @@ fn in_scope(path: &str, scope: Option<&str>) -> bool {
     }
 }
 
+fn walk_error_path(e: &ignore::Error) -> Option<&Path> {
+    match e {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => walk_error_path(err),
+        _ => None,
+    }
+}
+
+/// Say what could not be done: "Permission denied (os error 13)" alone helps nobody.
+fn ctx(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> io::Error {
+    move |e| io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
 /// Remove `p` if it is a directory tree without any file. Symlinks count as files and are not followed.
 fn remove_empty_dirs(p: &Path) {
     if fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
@@ -167,24 +180,38 @@ impl Store {
     /// One writer at a time: two snapshots at once would take the same id, and gc would delete data a snapshot is about to name.
     /// The lock goes away with the returned file, also when the process is killed.
     fn lock(&self) -> io::Result<fs::File> {
-        fs::create_dir_all(self.dir().join("snaps"))?;
+        let what = format!("cannot write the snapshot store in {}", clean(&self.dir().display().to_string()));
+        fs::create_dir_all(self.dir().join("snaps")).map_err(ctx(&what))?;
         // copies of 0600 files (.env, keys) live here: keep the store owner-only
         set_mode(&self.dir(), 0o700);
-        let f = fs::OpenOptions::new().write(true).create(true).truncate(false).open(self.dir().join("lock"))?;
-        f.lock()?;
+        let f = fs::OpenOptions::new().write(true).create(true).truncate(false).open(self.dir().join("lock")).map_err(ctx(&what))?;
+        f.lock().map_err(ctx(&what))?;
         Ok(f)
     }
 
     /// Files that would be snapshotted: .gitignore/.ignore respected (git repo or not),
     /// symlinks skipped, `.git` and our own store skipped. Size/binary filtering happens when reading.
     fn scan(&self) -> Vec<(String, PathBuf)> {
-        let mut out = vec![];
+        self.walk().0
+    }
+
+    /// The files, then what could not be looked at: folders that cannot be read, and names we cannot record.
+    fn walk(&self) -> (Vec<(String, PathBuf)>, Vec<String>, Vec<String>) {
+        let (mut out, mut blind, mut unnamed) = (vec![], vec![], vec![]);
         let walk = WalkBuilder::new(&self.root)
             .hidden(false)
             .require_git(false)
             .filter_entry(|e| !e.file_name().to_str().is_some_and(reserved))
             .build();
-        for e in walk.flatten() {
+        for e in walk {
+            let e = match e {
+                Ok(e) => e,
+                Err(err) => {
+                    let rel = walk_error_path(&err).and_then(|p| p.strip_prefix(&self.root).ok()).and_then(Path::to_str);
+                    blind.extend(rel.filter(|r| !r.is_empty()).map(|r| if cfg!(windows) { r.replace('\\', "/") } else { r.to_string() }));
+                    continue;
+                }
+            };
             let ft = match e.file_type() {
                 Some(f) => f,
                 None => continue,
@@ -193,15 +220,20 @@ impl Store {
                 continue;
             }
             // a name that is not UTF-8 would come back under another name
-            let Some(rel) = e.path().strip_prefix(&self.root).ok().and_then(Path::to_str) else { continue };
+            let Some(path) = e.path().strip_prefix(&self.root).ok() else { continue };
+            let Some(rel) = path.to_str() else {
+                unnamed.push(path.to_string_lossy().into_owned());
+                continue;
+            };
             let rel = if cfg!(windows) { rel.replace('\\', "/") } else { rel.to_string() };
             // shortcut: names with control characters (tab, newline, CR, ESC) or, outside Windows, a backslash would break the manifest or the terminal; skipped.
             if rel.contains(|c: char| c.is_control() || c == '\\') {
+                unnamed.push(rel);
                 continue;
             }
             out.push((rel, e.into_path()));
         }
-        out
+        (out, blind, unnamed)
     }
 
     /// Read a file if it is small and text; None means "not tracked by us".
@@ -226,7 +258,7 @@ impl Store {
                 || fs::File::open(p).and_then(|f| f.take(8192).read_to_end(&mut head)).is_err()
                 || is_binary(&head)
         };
-        let files = self.scan();
+        let (files, blind, unnamed) = self.walk();
         // git cannot bring an ignored .env back either, so it is the one ignored file worth naming
         let mut out: Vec<String> = fs::read_dir(&self.root).into_iter().flatten().flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
@@ -235,6 +267,8 @@ impl Store {
             .map(|n| format!("{n} (ignored)"))
             .collect();
         out.sort();
+        out.extend(blind.into_iter().map(|d| format!("{d} (cannot be read)")));
+        out.extend(unnamed.into_iter().map(|n| format!("{n} (unsupported file name)")));
         out.extend(files.into_iter().filter(|(_, p)| skipped(p)).map(|(rel, _)| rel));
         out
     }
@@ -259,24 +293,41 @@ impl Store {
         Ok(snaps)
     }
 
-    pub fn get(&self, id: u32) -> io::Result<Snap> {
-        self.list()?
+    /// Ids of snapshot files that cannot be read back.
+    pub fn damaged(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = fs::read_dir(self.dir().join("snaps"))
             .into_iter()
-            .find(|s| s.id == id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no snapshot {id}")))
+            .flatten()
+            .flatten()
+            .filter(|e| parse_snap(&e.path()).is_none())
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn get(&self, id: u32) -> io::Result<Snap> {
+        self.list()?.into_iter().find(|s| s.id == id).ok_or_else(|| {
+            let msg = if self.damaged().contains(&id) {
+                format!("snapshot {id} is damaged and cannot be used; see `agent-undo log` for the others")
+            } else {
+                format!("no snapshot {id}; see `agent-undo log`")
+            };
+            io::Error::new(io::ErrorKind::NotFound, msg)
+        })
     }
 
     /// Snapshot the tree. Returns None when nothing changed since the latest snapshot.
     pub fn snapshot(&self, label: &str) -> io::Result<Option<Snap>> {
         let _lock = self.lock()?;
-        self.take(label, &[]).map(|(snap, _)| snap)
+        self.take(label, &[]).map(|(snap, ..)| snap)
     }
 
     fn store(&self, data: &[u8]) -> io::Result<String> {
         let hash: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
         let op = self.obj_path(&hash);
         // a crash can leave an empty or cut-off object behind: do not build on it
-        if !fs::metadata(&op).is_ok_and(|m| m.len() == data.len() as u64) {
+        if !fs::read(&op).is_ok_and(|old| old == data) {
             fs::create_dir_all(op.parent().unwrap())?;
             let tmp = op.with_extension("tmp");
             private_write(&tmp, data)?;
@@ -301,10 +352,13 @@ impl Store {
         fs::symlink_metadata(&dir).is_ok_and(|m| m.is_file()).then_some(name)
     }
 
-    /// Snapshot under the lock. `also` is backed up even if ignored, binary or too big. Returns what is backed up now, new snapshot or not.
-    fn take(&self, label: &str, also: &[&String]) -> io::Result<(Option<Snap>, Entries)> {
+    /// Snapshot under the lock. `also` is backed up even if ignored, binary or too big. Returns what is backed up now, new snapshot or not,
+    /// and the id of the snapshot that holds it.
+    fn take(&self, label: &str, also: &[&String]) -> io::Result<(Option<Snap>, Entries, u32)> {
         let (mut entries, mut skipped) = (Entries::new(), BTreeSet::new());
-        for (rel, path) in self.scan() {
+        let (files, blind, _) = self.walk();
+        skipped.extend(blind);
+        for (rel, path) in files {
             let Some((data, mode)) = self.readable(&path) else {
                 skipped.insert(rel);
                 continue;
@@ -327,13 +381,12 @@ impl Store {
             if !skipped.is_subset(&l.skipped) {
                 self.write_skipped(l.id, &skipped | &l.skipped)?;
             }
-            return Ok((None, entries));
+            return Ok((None, entries, l.id));
         }
         let snap = Snap {
-            id: match snaps.last() {
-                None => 1,
-                Some(l) => l.id.checked_add(1).ok_or_else(|| io::Error::other("snapshot id overflow"))?,
-            },
+            // past damaged files too: they are not ours to write over
+            id: snaps.last().map(|l| l.id).max(self.damaged().pop()).unwrap_or(0)
+                .checked_add(1).ok_or_else(|| io::Error::other("snapshot id overflow"))?,
             time: now(),
             label: label.replace('\n', " "),
             entries: entries.clone(),
@@ -349,7 +402,8 @@ impl Store {
         let tmp = f.with_extension("tmp");
         private_write(&tmp, text.as_bytes())?;
         fs::rename(&tmp, &f)?;
-        Ok((Some(snap), entries))
+        let id = snap.id;
+        Ok((Some(snap), entries, id))
     }
 
     fn snap_path(&self, id: u32) -> PathBuf {
@@ -366,7 +420,7 @@ impl Store {
 
     /// Files `restore` leaves alone although they look like new ones: they were there, but not backed up.
     pub fn kept(&self, snap: &Snap, scope: Option<&str>) -> Vec<String> {
-        snap.skipped.iter().filter(|p| in_scope(p, scope) && self.readable(&self.root.join(p)).is_some()).cloned().collect()
+        snap.skipped.iter().filter(|p| in_scope(p, scope) && (self.root.join(p).is_dir() || self.readable(&self.root.join(p)).is_some())).cloned().collect()
     }
 
     /// Read an object and check it still hashes to its name (the store is writable by the agent).
@@ -374,7 +428,7 @@ impl Store {
         if !valid_hash(hash) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad object id"));
         }
-        let data = fs::read(self.obj_path(hash))?;
+        let data = fs::read(self.obj_path(hash)).map_err(ctx("saved data is missing from the snapshot store, so this snapshot cannot be used"))?;
         let got: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
         if got != hash {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("object {hash} is corrupt or was modified")));
@@ -420,8 +474,9 @@ impl Store {
     }
 
     /// Restore the tree (or just `scope`) to snapshot `id`. Takes a safety snapshot first,
-    /// so a restore can itself be undone. Returns (written, deleted).
-    pub fn restore(&self, id: u32, scope: Option<&str>) -> io::Result<(usize, usize)> {
+    /// so a restore can itself be undone.
+    /// Returns (written, deleted, id of the snapshot that holds what was there before).
+    pub fn restore(&self, id: u32, scope: Option<&str>) -> io::Result<(usize, usize, u32)> {
         let _lock = self.lock()?;
         let snap = self.get(id)?;
         if scope.is_some() && !snap.entries.keys().any(|p| in_scope(p, scope)) && !self.scan().iter().any(|(p, _)| in_scope(p, scope)) {
@@ -434,14 +489,22 @@ impl Store {
             self.read_obj(hash)?;
         }
         // everything written over below is in here, whatever its size, type or ignore rules
-        let backed = self.take(&format!("pre-restore {id}"), &wanted.iter().map(|(p, _)| *p).collect::<Vec<_>>())?.1;
+        let (_, backed, before) = self.take(&format!("pre-restore {id}"), &wanted.iter().map(|(p, _)| *p).collect::<Vec<_>>())?;
+        let (w, d) = self.apply(&snap, scope, &wanted, &backed).map_err(ctx(format!(
+            "restore stopped partway; `agent-undo restore {before}` puts back what was there. Fix this and run it again"
+        )))?;
+        Ok((w, d, before))
+    }
+
+    /// The part of `restore` that changes files.
+    fn apply(&self, snap: &Snap, scope: Option<&str>, wanted: &[(&String, &(u32, String))], backed: &Entries) -> io::Result<(usize, usize)> {
         let put = |rel: &str, mode: u32, hash: &str| -> io::Result<usize> {
             let target = self.root.join(rel);
             let data = self.read_obj(hash)?;
             let same = fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file() && mode_of(&m) == mode)
                 && fs::read(&target).ok().as_deref() == Some(&data[..]);
             if !same {
-                self.write_restored(rel, &data, mode)?;
+                self.write_restored(rel, &data, mode).map_err(ctx(clean(rel)))?;
             }
             Ok(!same as usize)
         };
@@ -460,7 +523,7 @@ impl Store {
         let (mut w, mut d) = (0, 0);
         // 1. ignore files first, or files they protect would look like new files in step 2.
         //    One that is blocked by something step 2 removes is written in step 3.
-        for (rel, (mode, hash)) in &wanted {
+        for (rel, (mode, hash)) in wanted {
             if is_ignore_file(rel) {
                 w += put(rel, *mode, hash).unwrap_or(0);
             }
@@ -469,11 +532,12 @@ impl Store {
         //    case-insensitive disk `README` left for later would be the just restored `Readme`.
         //    Delete only files the snapshot above holds: step 1 can bring files into view that were ignored until now.
         for (rel, path) in self.scan() {
-            if snap.entries.contains_key(&rel) || snap.skipped.contains(&rel) || !in_scope(&rel, scope) || was_ignored(&path) || !backed.contains_key(&rel) {
+            // `skipped` also names folders that could not be read: nothing below one of those is new
+            if snap.entries.contains_key(&rel) || Path::new(&rel).ancestors().any(|a| a.to_str().is_some_and(|a| snap.skipped.contains(a))) || !in_scope(&rel, scope) || was_ignored(&path) || !backed.contains_key(&rel) {
                 continue;
             }
             writable(&path);
-            fs::remove_file(&path)?;
+            fs::remove_file(&path).map_err(ctx(format!("cannot delete {}", clean(&rel))))?;
             d += 1;
             let mut p = path.parent();
             while let Some(dir) = p {
@@ -484,7 +548,7 @@ impl Store {
             }
         }
         // 3. everything else
-        for (rel, (mode, hash)) in &wanted {
+        for (rel, (mode, hash)) in wanted {
             w += put(rel, *mode, hash)?;
         }
         Ok((w, d))
@@ -494,6 +558,11 @@ impl Store {
     /// Returns (snapshots removed, objects removed).
     pub fn gc(&self, keep: usize) -> io::Result<(usize, usize)> {
         let _lock = self.lock()?;
+        // the data of a damaged snapshot looks unused, and may be the only copy left
+        if let Some(id) = self.damaged().first() {
+            let msg = format!("nothing removed: snapshot {id} is damaged, so its data would be lost. To give it up, delete {}", self.snap_path(*id).display());
+            return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+        }
         let snaps = self.list()?;
         let cut = snaps.len().saturating_sub(keep);
         for s in &snaps[..cut] {
@@ -561,6 +630,9 @@ impl Store {
 fn parse_snap(p: &Path) -> Option<Snap> {
     let id: u32 = p.file_name()?.to_str()?.parse().ok()?;
     let text = fs::read_to_string(p).ok()?;
+    if !text.ends_with('\n') {
+        return None; // cut off: a shortened path would pass for another file
+    }
     let mut lines = text.lines();
     let time = lines.next()?.parse().ok()?;
     let label = lines.next()?.to_string();

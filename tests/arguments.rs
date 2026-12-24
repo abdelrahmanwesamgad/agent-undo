@@ -68,6 +68,6 @@ fn restore_keeps_files_the_snapshot_had_to_skip() {
     assert!(!p("new.txt").exists());
     assert!(out.contains("left as they are") && out.contains("big.csv"), "{out}");
     // gc leaves no list behind for a snapshot it removes
-    assert!(tool(&["gc", "--keep", "0"]).status.success());
-    assert_eq!(std::fs::read_dir(p(".agent-undo/snaps")).unwrap().count(), 0);
+    assert!(tool(&["gc", "--keep", "1"]).status.success());
+    assert_eq!(std::fs::read_dir(p(".agent-undo/snaps")).unwrap().count(), 2); // one snapshot and its list
 }
