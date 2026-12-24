@@ -138,4 +138,6 @@ cargo test
 - Restored directories get default permissions (directory modes are not recorded). Terminal escapes in labels and file names are replaced when printed. File content shown by `diff` has its control characters other than newline and tab replaced when it goes to a terminal, so an escape sequence an agent wrote into a file cannot retitle the terminal, write the clipboard or hide lines; piped or redirected (`agent-undo diff > patch`), it is printed exactly.
 - A snapshot taken mid-write by the agent can capture a half-written file; the next one fixes it.
 
-MIT licensed.
+## License
+
+agent-undo is free to use, change and share, but not to sell. The code is public. The exact terms are the MIT License plus the Commons Clause, in [LICENSE](LICENSE). Versions up to commit 9eb3f4c (release v0.1.10) were under the plain MIT License and stay that way.

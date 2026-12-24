@@ -1,10 +1,10 @@
 [package]
 name = "agent-undo"
-version = "0.1.10"
+version = "0.1.11"
 rust-version = "1.89"
 edition = "2021"
 description = "Snapshot and restore your working tree around AI coding agents, including untracked files and shell edits"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/abdelrahmanwesamgad/agent-undo"
 
 [dependencies]
