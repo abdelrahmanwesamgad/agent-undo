@@ -170,7 +170,13 @@ fn run(st: &Store, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> s
             for (k, p) in Store::changes(old, new) {
                 println!("{k} {}", clean(&p));
             }
-            print!("{}", st.diff(old, new)?);
+            let d = st.diff(old, new)?;
+            // piped (`> patch`) it stays exact; on a terminal the agent's escape sequences are not run
+            if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                print!("{}", agent_undo::clean_text(&d));
+            } else {
+                print!("{d}");
+            }
         }
         "restore" => {
             let id: u32 = pos.first().and_then(|s| s.parse().ok()).ok_or_else(|| bad("usage: restore <id> [path]"))?;

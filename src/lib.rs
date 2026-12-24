@@ -90,6 +90,13 @@ pub fn clean(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
 
+/// File text for a terminal: newlines and tabs stay, every other control character (ESC, BEL, CR,
+/// ...) is replaced, so content an agent wrote cannot retitle the terminal, write the clipboard
+/// (OSC 52) or move the cursor to hide lines.
+pub fn clean_text(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { '?' } else { c }).collect()
+}
+
 fn valid_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }

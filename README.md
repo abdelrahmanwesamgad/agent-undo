@@ -135,7 +135,7 @@ cargo test
 - `restore` first backs up every file it is about to overwrite, even one that is now ignored, binary or too big, so a restore can be undone. A new file that is ignored is left alone.
 - Windows: the read-only flag of a file is not recorded, so a restored file is writable. `agent-undo run -- npm test` needs `npm.cmd`, because npm is a script there.
 - The store sits inside the directory an agent can write to. Restore treats it as untrusted: manifest paths must stay inside the root (no `..`, absolute paths, `.git` or the store itself, in any letter case; versions before 0.1.7 missed `.GIT` on macOS), objects are checked against their SHA-256 name, setuid/setgid bits are dropped, restore does not write through symlinks (checked, not race-free), and the store is mode 0700. An agent can still delete or replace the whole store; there is no integrity protection against that.
-- Restored directories get default permissions (directory modes are not recorded). Terminal escapes in labels and file names are replaced when printed; file content shown by `diff` is printed raw.
+- Restored directories get default permissions (directory modes are not recorded). Terminal escapes in labels and file names are replaced when printed. File content shown by `diff` has its control characters other than newline and tab replaced when it goes to a terminal, so an escape sequence an agent wrote into a file cannot retitle the terminal, write the clipboard or hide lines; piped or redirected (`agent-undo diff > patch`), it is printed exactly.
 - A snapshot taken mid-write by the agent can capture a half-written file; the next one fixes it.
 
 MIT licensed.

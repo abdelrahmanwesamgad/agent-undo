@@ -164,3 +164,15 @@ fn huge_snapshot_id_does_not_panic() {
     let o = au(&proj, &["snap", "again"]);
     assert_ne!(o.status.code(), Some(101), "panicked: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+/// File content printed by `diff` comes from files an agent wrote: on a terminal its escape
+/// sequences (title, clipboard via OSC 52, cursor moves that hide lines) must not reach the terminal.
+#[test]
+fn diff_text_for_a_terminal_keeps_lines_and_drops_escapes() {
+    let raw = "+ok\tline\n+\x1b]52;c;ZXZpbA==\x07hidden\n+\x1b[2Kerased\r\n";
+    let safe = agent_undo::clean_text(raw);
+    assert!(!safe.contains('\x1b') && !safe.contains('\x07') && !safe.contains('\r'), "{safe:?}");
+    assert_eq!(safe.lines().count(), raw.lines().count());
+    assert!(safe.contains("+ok\tline"));
+    assert!(safe.contains("hidden") && safe.contains("erased"));
+}
