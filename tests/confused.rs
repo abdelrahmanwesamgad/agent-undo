@@ -68,9 +68,10 @@ fn files_in_a_folder_that_could_not_be_read_are_not_deleted() {
     mode(&d.join("locked"), 0o000);
     let o = au(d, &["snap"]);
     mode(&d.join("locked"), 0o755);
+    let r = au(d, &["restore", "1"]);
+    assert!(d.join("locked/f").exists(), "restore deleted a file it never backed up: {}", all(&r));
+    assert!(r.status.success() && read(&d.join("locked/f")) == "mine\n", "{}", all(&r));
     assert!(all(&o).contains("locked (cannot be read)"), "{}", all(&o));
-    let o = au(d, &["restore", "1"]);
-    assert!(o.status.success() && d.join("locked/f").exists(), "{}", all(&o));
 }
 
 #[test]
