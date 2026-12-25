@@ -165,6 +165,7 @@ fn scope_of(st: &Store, cwd: &Path, id: u32, arg: &str) -> std::io::Result<Strin
 
 fn run(st: &Store, cwd: &Path, cmd: &str, pos: &[String], tail: &[String], keep: usize) -> std::io::Result<ExitCode> {
     let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
+    let not_an_id = |s: &str| format!("{} is not a snapshot number; `agent-undo log` lists them", clean(s));
     match cmd {
         "snap" => snap_msg(st, &pos.join(" ").trim().to_string().pipe(|l| if l.is_empty() { "manual".into() } else { l })).map(|()| warn_unprotected(st))?,
         "run" => {
@@ -237,7 +238,7 @@ fn run(st: &Store, cwd: &Path, cmd: &str, pos: &[String], tail: &[String], keep:
         "diff" => {
             let snaps = st.list()?;
             let id: u32 = match pos.first() {
-                Some(s) => s.parse().map_err(|_| bad("usage: diff [id]"))?,
+                Some(s) => s.parse().map_err(|_| bad(&not_an_id(s)))?,
                 None => snaps.last().ok_or_else(|| bad("no snapshots yet"))?.id,
             };
             let new = snaps.iter().find(|s| s.id == id).ok_or_else(|| bad("no such snapshot; see `agent-undo log`"))?;
@@ -254,7 +255,10 @@ fn run(st: &Store, cwd: &Path, cmd: &str, pos: &[String], tail: &[String], keep:
             }
         }
         "restore" => {
-            let id: u32 = pos.first().and_then(|s| s.parse().ok()).ok_or_else(|| bad("usage: restore <id> [path]"))?;
+            let id: u32 = match pos.first() {
+                Some(s) => s.parse().map_err(|_| bad(&not_an_id(s)))?,
+                None => return Err(bad("usage: restore <id> [path]; `agent-undo log` lists the numbers")),
+            };
             if pos.get(1).is_some_and(|p| p.is_empty()) {
                 return Err(bad("the path is empty; leave it out to restore everything")); // e.g. an unset shell variable
             }

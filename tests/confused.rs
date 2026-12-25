@@ -221,3 +221,18 @@ fn watch_keeps_going_after_a_failed_snapshot() {
     child.wait().unwrap();
     assert!(alive && snaps.join("00000002").exists());
 }
+
+#[test]
+fn a_word_instead_of_a_snapshot_number_says_so() {
+    let t = tempdir().unwrap();
+    let d = t.path();
+    fs::write(d.join("a"), "x\n").unwrap();
+    assert!(au(d, &["snap"]).status.success());
+    for args in [&["restore", "abc"][..], &["diff", "latest"][..]] {
+        let o = au(d, args);
+        assert!(!o.status.success(), "{args:?}");
+        assert!(all(&o).contains("is not a snapshot number") && all(&o).contains("agent-undo log"), "{args:?}: {}", all(&o));
+    }
+    assert!(all(&au(d, &["restore"])).contains("agent-undo log"));
+    assert_eq!(read(&d.join("a")), "x\n");
+}
